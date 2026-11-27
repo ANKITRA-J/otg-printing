@@ -54,6 +54,31 @@ object CanonIvecProtocol {
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
+    /**
+     * Official Canon IVEC maintenance job sequence verified against cnijfilter2 cmdtocanonij3
+     * and canong2070.ppd (#CNIJ-IVEC-CAPABILITY-MAINTENANCE).
+     */
+    fun startMaintenanceJob(jobId: String = DEFAULT_JOB_ID): ByteArray {
+        val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/"><ivec:contents><ivec:operation>StartJob</ivec:operation><ivec:param_set servicetype="maintenance"><ivec:jobID>$jobId</ivec:jobID><ivec:bidi>0</ivec:bidi><vcn:host_environment>linux</vcn:host_environment></ivec:param_set></ivec:contents></cmd>"""
+        return xml.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun setMaintenanceJobConfiguration(jobId: String = DEFAULT_JOB_ID, now: Date = Date()): ByteArray {
+        val fmt = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(now)
+        val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/"><ivec:contents><ivec:operation>SetJobConfiguration</ivec:operation><ivec:param_set servicetype="maintenance"><ivec:jobID>$jobId</ivec:jobID><ivec:datetime>$fmt</ivec:datetime></ivec:param_set></ivec:contents></cmd>"""
+        return xml.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun testPrintNozzleCheck(jobId: String = DEFAULT_JOB_ID): ByteArray {
+        val xml = """<?xml version="1.0" encoding="utf-8"?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>TestPrint</ivec:operation><ivec:param_set servicetype="maintenance"><ivec:type>nozzle_check</ivec:type><ivec:jobID>$jobId</ivec:jobID></ivec:param_set></ivec:contents></cmd>"""
+        return xml.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun endMaintenanceJob(jobId: String = DEFAULT_JOB_ID): ByteArray {
+        val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>EndJob</ivec:operation><ivec:param_set servicetype="maintenance"><ivec:jobID>$jobId</ivec:jobID></ivec:param_set></ivec:contents></cmd>"""
+        return xml.toByteArray(StandardCharsets.UTF_8)
+    }
+
     fun parseStatusXml(raw: ByteArray): IvecStatus {
         val text = String(raw, StandardCharsets.UTF_8)
         val opState = extractTag(text, "operation_state")

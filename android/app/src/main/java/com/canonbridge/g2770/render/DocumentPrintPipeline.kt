@@ -125,8 +125,8 @@ object DocumentPrintPipeline {
     }
 
     /**
-     * Generates a compact stacked Black/C/M/Y nozzle-check stripe near the top of the sheet
-     * (no text or outer border, minimal ink and paper usage, separate rows per ink channel).
+     * Generates a fallback Canon-style nozzle check matching Canon firmware layout (used when
+     * printing over IPP-only or Remote Server instead of USB Canon IVEC maintenance).
      */
     suspend fun encodeDiagnosticTestPage(
         context: Context,
@@ -138,85 +138,121 @@ object DocumentPrintPipeline {
         val combinedFile = File.createTempFile("canon_test_all_", ".pwg", context.cacheDir)
         val singleFile = File.createTempFile("canon_test_p0_", ".pwg", context.cacheDir)
 
-        // Compact Canon-style nozzle check at native DPI (~26mm vertical footprint at 600 DPI):
-        // 1) Top PGBK block: staggered Excel-tab-like alignment grid in isolated black swaths
-        // 2) Below with clean white separation: paired Dark + Light Cyan, Magenta, Yellow strips
+        // Safe top offset (~16mm at 600 DPI) avoids edge clipping while fitting neatly at top of sheet:
+        // Left guide column ([bar] BK / C / C / M / M / Y / Y [bar]) + right BK grid & 6 separated CMY bars
         val scale = dpi / 600f
-        val topY = (84f * scale).coerceAtLeast(16f)
-        val blockW = (widthPx * 0.58f).coerceAtLeast(200f)
-        val startX = ((widthPx - blockW) * 0.5f).coerceAtLeast(36f * scale)
-        val endX = (startX + blockW).coerceAtMost(widthPx - 36f * scale)
+        val topY = (380f * scale).coerceAtLeast(48f)
+        val leftX = (140f * scale).coerceAtLeast(24f)
 
-        val gridCols = 24
-        val gridRows = 6
-        val cellW = (endX - startX) / gridCols
-        val cellH = (22f * scale).coerceAtLeast(8f)
+        val markerW = (28f * scale).coerceAtLeast(8f)
+        val labelBoxW = (190f * scale).coerceAtLeast(52f)
+        val markerRightX = leftX + labelBoxW
+        val patternStartX = markerRightX + (48f * scale).coerceAtLeast(14f)
+        val patternW = (widthPx * 0.44f).coerceAtLeast(220f)
+        val patternEndX = (patternStartX + patternW).coerceAtMost(widthPx - 60f * scale)
+
+        val gridCols = 42
+        val gridRows = 10
+        val cellW = (patternEndX - patternStartX) / gridCols
+        val cellH = (22f * scale).coerceAtLeast(6f)
         val gridH = gridRows * cellH
-        val stroke = (2.8f * scale).coerceAtLeast(1.5f)
+        val stroke = (2.2f * scale).coerceAtLeast(1.5f)
 
-        val postBlackGap = (36f * scale).coerceAtLeast(12f)
-        val toneH = (44f * scale).coerceAtLeast(14f)
-        val colorGap = (20f * scale).coerceAtLeast(6f)
-        val bottomPad = (60f * scale).coerceAtLeast(16f)
+        val rowGap = (18f * scale).coerceAtLeast(6f)
+        val bandH = (56f * scale).coerceAtLeast(16f)
+        val bottomPad = (80f * scale).coerceAtLeast(20f)
 
-        val colorPairs = arrayOf(
-            intArrayOf(Color.rgb(0, 255, 255), Color.rgb(153, 255, 255)),   // Cyan: Dark + Light
-            intArrayOf(Color.rgb(255, 0, 255), Color.rgb(255, 153, 255)),   // Magenta: Dark + Light
-            intArrayOf(Color.rgb(255, 255, 0), Color.rgb(255, 255, 135))    // Yellow: Dark + Light
+        data class ToneStrip(val label: String, val color: Int, val markerColor: Int)
+        val strips = listOf(
+            ToneStrip("C", Color.rgb(0, 255, 255), Color.rgb(65, 110, 155)),
+            ToneStrip("C", Color.rgb(155, 255, 255), Color.rgb(115, 145, 175)),
+            ToneStrip("M", Color.rgb(255, 0, 255), Color.rgb(125, 70, 130)),
+            ToneStrip("M", Color.rgb(255, 155, 255), Color.rgb(170, 125, 175)),
+            ToneStrip("Y", Color.rgb(255, 255, 0), Color.rgb(150, 130, 55)),
+            ToneStrip("Y", Color.rgb(255, 255, 140), Color.rgb(190, 175, 110))
         )
-        val colorsStartY = topY + gridH + postBlackGap
-        val totalContentH = colorsStartY + colorPairs.size * (toneH * 2f) + (colorPairs.size - 1) * colorGap + bottomPad
-        val bmpHeight = minOf(heightPx, kotlin.math.ceil(totalContentH).toInt().coerceAtLeast(96))
+
+        val bandsStartY = topY + gridH + rowGap
+        val totalContentH = bandsStartY + strips.size * bandH + (strips.size - 1) * rowGap + bottomPad
+        val bmpHeight = minOf(heightPx, kotlin.math.ceil(totalContentH).toInt().coerceAtLeast(120))
 
         val bmp = Bitmap.createBitmap(widthPx, bmpHeight, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.WHITE)
 
-            // 1. Staggered Black (PGBK) Excel-tab lattice grid
             val linePaint = Paint().apply {
                 color = Color.BLACK
                 style = Paint.Style.FILL
                 isAntiAlias = false
             }
-            // Horizontal grid lines across each row boundary
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.BLACK
+                textAlign = Paint.Align.CENTER
+                textSize = (34f * scale).coerceAtLeast(10f)
+            }
+            val markerPaint = Paint().apply {
+                style = Paint.Style.FILL
+                isAntiAlias = false
+            }
+
+            // 1. BK label markers + staggered Black alignment mesh grid
+            val bkMarkerTop = topY + (gridH - bandH * 1.15f).coerceAtLeast(0f) * 0.5f
+            val bkMarkerBottom = bkMarkerTop + bandH * 1.15f
+            markerPaint.color = Color.BLACK
+            canvas.drawRect(leftX, bkMarkerTop, leftX + markerW, bkMarkerBottom, markerPaint)
+            canvas.drawRect(markerRightX - markerW, bkMarkerTop, markerRightX, bkMarkerBottom, markerPaint)
+            canvas.drawText(
+                "BK",
+                (leftX + markerRightX) * 0.5f,
+                (bkMarkerTop + bkMarkerBottom) * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f,
+                textPaint
+            )
+
             for (r in 0..gridRows) {
                 val y = topY + r * cellH
-                canvas.drawRect(startX, y, endX, y + stroke, linePaint)
+                canvas.drawRect(patternStartX, y, patternEndX, y + stroke, linePaint)
             }
-            // Staggered vertical tab dividers per row (shifted half a cell on odd rows)
             for (r in 0 until gridRows) {
                 val rowTop = topY + r * cellH
                 val rowBottom = rowTop + cellH + stroke
                 val halfShift = if (r % 2 == 1) cellW * 0.5f else 0f
-                // Left/right outer boundaries
-                canvas.drawRect(startX, rowTop, startX + stroke, rowBottom, linePaint)
-                canvas.drawRect(endX - stroke, rowTop, endX, rowBottom, linePaint)
+                canvas.drawRect(patternStartX, rowTop, patternStartX + stroke, rowBottom, linePaint)
+                canvas.drawRect(patternEndX - stroke, rowTop, patternEndX, rowBottom, linePaint)
                 for (c in 1 until gridCols) {
-                    val x = startX + c * cellW - halfShift
-                    if (x > startX + stroke && x < endX - stroke) {
+                    val x = patternStartX + c * cellW - halfShift
+                    if (x > patternStartX + stroke && x < patternEndX - stroke) {
                         canvas.drawRect(x, rowTop, x + stroke, rowBottom, linePaint)
                     }
                 }
                 if (halfShift > 0f) {
-                    val lastX = startX + gridCols * cellW - halfShift
-                    if (lastX < endX - stroke) {
+                    val lastX = patternStartX + gridCols * cellW - halfShift
+                    if (lastX < patternEndX - stroke) {
                         canvas.drawRect(lastX, rowTop, lastX + stroke, rowBottom, linePaint)
                     }
                 }
             }
 
-            // 2. Stacked Dark + Light Cyan, Magenta, Yellow bands
+            // 2. Separated C / C / M / M / Y / Y rows (dark then light per channel)
             val fillPaint = Paint().apply {
                 style = Paint.Style.FILL
                 isAntiAlias = false
             }
-            colorPairs.forEachIndexed { idx, pair ->
-                val pairY = colorsStartY + idx * (toneH * 2f + colorGap)
-                fillPaint.color = pair[0]
-                canvas.drawRect(startX, pairY, endX, pairY + toneH, fillPaint)
-                fillPaint.color = pair[1]
-                canvas.drawRect(startX, pairY + toneH, endX, pairY + toneH * 2f, fillPaint)
+            strips.forEachIndexed { idx, strip ->
+                val yTop = bandsStartY + idx * (bandH + rowGap)
+                val yBot = yTop + bandH
+                markerPaint.color = strip.markerColor
+                canvas.drawRect(leftX, yTop, leftX + markerW, yBot, markerPaint)
+                canvas.drawRect(markerRightX - markerW, yTop, markerRightX, yBot, markerPaint)
+                canvas.drawText(
+                    strip.label,
+                    (leftX + markerRightX) * 0.5f,
+                    (yTop + yBot) * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f,
+                    textPaint
+                )
+
+                fillPaint.color = strip.color
+                canvas.drawRect(patternStartX, yTop, patternEndX, yBot, fillPaint)
             }
 
             writeBitmapAsSinglePwg(bmp, widthPx, heightPx, singleFile, combinedFile, options, dpi)

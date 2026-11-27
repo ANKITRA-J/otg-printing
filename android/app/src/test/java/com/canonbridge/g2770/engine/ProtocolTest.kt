@@ -73,6 +73,15 @@ class ProtocolTest {
         assertEquals("stopped", st.operationState)
         assertEquals("media_empty", st.detail)
         assertEquals("1000", st.supportCode)
+
+        val mStart = String(CanonIvecProtocol.startMaintenanceJob(), StandardCharsets.UTF_8)
+        assertTrue(mStart.contains("""servicetype="maintenance""""))
+        assertTrue(mStart.contains("<ivec:jobID>00000002</ivec:jobID>"))
+        val mTest = String(CanonIvecProtocol.testPrintNozzleCheck(), StandardCharsets.UTF_8)
+        assertTrue(mTest.contains("<ivec:operation>TestPrint</ivec:operation>"))
+        assertTrue(mTest.contains("<ivec:type>nozzle_check</ivec:type>"))
+        val mEnd = String(CanonIvecProtocol.endMaintenanceJob(), StandardCharsets.UTF_8)
+        assertTrue(mEnd.contains("<ivec:operation>EndJob</ivec:operation>"))
     }
 
     @Test

@@ -100,12 +100,14 @@ object PwgRasterEncoder {
         bb.putInt(OFF_COLOR_SPACE, colorSpace)
         bb.putInt(OFF_NUM_COLORS, numColors)
 
-        // Vendor & Page integers
+        // PWG Raster v2 transform & image box integers (PWG-5102.4)
         bb.putInt(OFF_CUPS_INT, totalPageCountHeader)
-        bb.putInt(OFF_CUPS_INT + 12, 0) // Left
-        bb.putInt(OFF_CUPS_INT + 16, 0) // Bottom
-        bb.putInt(OFF_CUPS_INT + 20, widthPx) // Right
-        bb.putInt(OFF_CUPS_INT + 24, heightPx) // Top
+        bb.putInt(OFF_CUPS_INT + 4, 1) // CrossFeedTransform
+        bb.putInt(OFF_CUPS_INT + 8, 1) // FeedTransform
+        bb.putInt(OFF_CUPS_INT + 12, 0) // ImageBoxLeft
+        bb.putInt(OFF_CUPS_INT + 16, 0) // ImageBoxTop
+        bb.putInt(OFF_CUPS_INT + 20, widthPx) // ImageBoxRight
+        bb.putInt(OFF_CUPS_INT + 24, heightPx) // ImageBoxBottom
         bb.putInt(OFF_CUPS_INT + 28, 0x00FFFFFF) // PwgRaster white background hint
 
         return header

@@ -664,6 +664,62 @@ class UsbPrinterManager(context: Context) {
     }
 
     /**
+     * Triggers the Canon printer's built-in hardware nozzle check pattern (firmware maintenance ROM)
+     * over Canon IVEC USB Class 7/1/2.
+     */
+    suspend fun runHardwareNozzleCheck(): Result<String> = withContext(Dispatchers.IO) {
+        usbMutex.withLock {
+            val dev = findCandidatePrinter()
+                ?: return@withContext Result.failure(IllegalStateException("Printer not connected via USB-C"))
+            if (!usbManager.hasPermission(dev)) {
+                return@withContext Result.failure(IllegalStateException("USB permission not granted"))
+            }
+            val ep = findAnyBidirOrOutPrinterInterface(dev)
+                ?: return@withContext Result.failure(IllegalStateException("Canon IVEC interface unavailable"))
+            val conn = usbManager.openDevice(dev)
+                ?: return@withContext Result.failure(IllegalStateException("Cannot open USB device"))
+            if (!claimAndSelectInterface(conn, ep.iface, "Canon Nozzle Check")) {
+                conn.close()
+                return@withContext Result.failure(IllegalStateException("Failed to claim USB printer interface"))
+            }
+            val jobId = CanonIvecProtocol.DEFAULT_JOB_ID
+            try {
+                drainBulkInStatus(conn, ep.bulkIn, 30)
+                writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.startMaintenanceJob(jobId))
+                val startResp = readBulkOnce(conn, ep.bulkIn, 2048, 400)
+                if (startResp != null) {
+                    val st = CanonIvecProtocol.parseStatusXml(startResp)
+                    log("Maintenance StartJob: ${st.status} ${st.detail} ${st.supportCode}".trim())
+                    if (st.status == "ng" || st.operationState == "ng" || "not_support" in st.detail) {
+                        runCatching { writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endMaintenanceJob(jobId)) }
+                        return@withContext Result.failure(IllegalStateException("Hardware nozzle check declined"))
+                    }
+                }
+                writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setMaintenanceJobConfiguration(jobId))
+                drainBulkInStatus(conn, ep.bulkIn, 80)
+                writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.testPrintNozzleCheck(jobId))
+                val testResp = readBulkOnce(conn, ep.bulkIn, 2048, 500)
+                if (testResp != null) {
+                    val st = CanonIvecProtocol.parseStatusXml(testResp)
+                    log("Maintenance TestPrint: ${st.status} ${st.detail} ${st.supportCode}".trim())
+                    if (st.status == "ng" || st.operationState == "ng" || "not_support" in st.detail) {
+                        runCatching { writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endMaintenanceJob(jobId)) }
+                        return@withContext Result.failure(IllegalStateException("Hardware nozzle check rejected"))
+                    }
+                }
+                writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endMaintenanceJob(jobId))
+                drainBulkInStatus(conn, ep.bulkIn, 250)
+                return@withContext Result.success("Printed Canon nozzle check")
+            } catch (e: Exception) {
+                return@withContext Result.failure(e)
+            } finally {
+                conn.releaseInterface(ep.iface)
+                conn.close()
+            }
+        }
+    }
+
+    /**
      * Streams raw bytes directly over USB Class 7/1/2 for the Cloud/Docker WebSocket bridge mode.
      */
     suspend fun streamRawBridgeJob(

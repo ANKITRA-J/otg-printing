@@ -71,10 +71,16 @@ enum class PageOrder(val label: String) {
     REVERSE("Reverse")
 }
 
+enum class AppThemeMode(val label: String) {
+    SYSTEM("Auto"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
 enum class TransportPreference(val label: String) {
-    AUTO("Automatic (Recommended)"),
-    IPP_USB("Standard USB (IPP)"),
-    CANON_IVEC("Canon Direct USB"),
+    AUTO("Automatic"),
+    IPP_USB("Standard IPP"),
+    CANON_IVEC("Canon Direct"),
     CLOUD_BRIDGE("Remote Server")
 }
 

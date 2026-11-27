@@ -40,6 +40,11 @@ class PwgRasterEncoderTest {
         assertEquals(3, bb.getInt(420))
         assertEquals("auto", String(hdr, 1668, 4))
         assertEquals("A4", String(hdr, 1732, 2))
+        assertEquals(1, bb.getInt(452))
+        assertEquals(1, bb.getInt(456)) // CrossFeedTransform
+        assertEquals(1, bb.getInt(460)) // FeedTransform
+        assertEquals(2400, bb.getInt(472)) // ImageBoxRight
+        assertEquals(3413, bb.getInt(476)) // ImageBoxBottom
     }
 
     @Test

@@ -15,7 +15,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 - **Full Native Print Controls:**
   - **Paper Sizes:** A4, A4 Borderless, 4" × 6", 4" × 6" Borderless, 5" × 7", 5" × 7" Borderless, Letter, A5, Legal (native Canon `cnijfilter2` `600 DPI` raster geometry).
   - **Media Types:** Plain Paper, Photo Paper Plus Glossy II, Glossy Photo Paper, Matte Photo Paper, Photo Paper, High Resolution Paper.
-  - **Color & Layout:** Color & Black & White, Copies (`1–20`), Fit-to-Page, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, and compact Canon-style nozzle check test print (staggered Black alignment grid + stacked two-tone dark/light `C/M/Y` strips).
+  - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware USB maintenance Nozzle Check (`TestPrint` `nozzle_check`) with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
 - **Native Android Integration:**
   - Registers as an Android **System Print Service** (`Settings -> Printing -> Canon G2770 Print`) with live USB attach/permission state tracking so WhatsApp, Chrome, Files, Gallery, and PDF viewers can print directly from the Android Print sheet.
   - Registers as an Android **Share / Open With** target (`SEND`, `SEND_MULTIPLE`, `VIEW`) for PDFs (`application/pdf`, `application/x-pdf`, generic file manager/WhatsApp `*/*` shares) and images (`image/*`).
@@ -24,7 +24,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK (generated locally under `releases/` or uploaded to GitHub Releases): `releases/CanonG2770Print-v1.0.4.apk` (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK (generated locally under `releases/` or uploaded to GitHub Releases): `releases/CanonG2770Print-v1.0.5.apk` (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
   cd android
@@ -32,7 +32,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
   ```
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.4.apk
+  adb install -r releases/CanonG2770Print-v1.0.5.apk
   ```
 
 ---

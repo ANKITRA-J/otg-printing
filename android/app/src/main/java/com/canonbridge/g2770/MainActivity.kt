@@ -15,6 +15,8 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,6 +28,7 @@ import com.canonbridge.g2770.bridge.CloudBridgeService
 import com.canonbridge.g2770.bridge.CloudPrintClient
 import com.canonbridge.g2770.bridge.LanDiscovery
 import com.canonbridge.g2770.engine.PageSelector
+import com.canonbridge.g2770.model.AppThemeMode
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.MediaType
 import com.canonbridge.g2770.model.PageOrder
@@ -49,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private val prefs by lazy { getSharedPreferences("canon_bridge_prefs", MODE_PRIVATE) }
 
     private var activeTab by mutableIntStateOf(0)
+    private var themeMode by mutableStateOf(AppThemeMode.SYSTEM)
     private var selectedUri by mutableStateOf<Uri?>(null)
     private var selectedDoc by mutableStateOf<DocumentPrintPipeline.DocumentMetadata?>(null)
     private var previewBitmap by mutableStateOf<Bitmap?>(null)
@@ -90,10 +94,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
-            navigationBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
-        )
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         usbManager = UsbPrinterManager(this)
@@ -123,6 +124,20 @@ class MainActivity : ComponentActivity() {
             val bridgeRunning by CloudBridgeService.running.collectAsState()
             val bridgeStatus by CloudBridgeService.bridgeStatus.collectAsState()
 
+            val sysDark = isSystemInDarkTheme()
+            val isDark = when (themeMode) {
+                AppThemeMode.SYSTEM -> sysDark
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
+            LaunchedEffect(isDark) {
+                val darkBar = AndroidColor.rgb(28, 28, 30)
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) SystemBarStyle.dark(darkBar) else SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
+                    navigationBarStyle = if (isDark) SystemBarStyle.dark(darkBar) else SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
+                )
+            }
+
             CanonBridgeAppScreen(
                 printer = printer,
                 selectedDoc = selectedDoc,
@@ -133,6 +148,12 @@ class MainActivity : ComponentActivity() {
                 lastStatusMessage = statusMessage,
                 selectedTab = activeTab,
                 onSelectTab = { activeTab = it },
+                themeMode = themeMode,
+                isDarkTheme = isDark,
+                onThemeModeChange = {
+                    themeMode = it
+                    prefs.edit().putString("theme_mode", it.name).apply()
+                },
                 showDuplexStep2Dialog = showDuplexDialog,
                 duplexOddPageWarning = duplexOddPageWarning,
                 jobs = jobHistory,
@@ -412,6 +433,23 @@ class MainActivity : ComponentActivity() {
                 } else {
                     usbManager.snapshot.value
                 }
+
+                // Prefer Canon's built-in firmware nozzle check command on USB IVEC (prints exact Canon grid)
+                if (printOptions.transport != TransportPreference.IPP_USB &&
+                    printOptions.transport != TransportPreference.CLOUD_BRIDGE &&
+                    snap.usbAttached &&
+                    snap.permissionGranted &&
+                    snap.supportsCanonIvec
+                ) {
+                    printProgress = PrintProgressUi(true, 0.5f, "Printing nozzle check...")
+                    val hwRes = usbManager.runHardwareNozzleCheck()
+                    if (hwRes.isSuccess) {
+                        recordHistory("Nozzle Check", testOptions, 0L, hwRes)
+                        return@launch
+                    }
+                    usbManager.log("Hardware nozzle check fallback: ${hwRes.exceptionOrNull()?.message}")
+                }
+
                 val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, testOptions)
                 printProgress = PrintProgressUi(true, 0.3f, "Preparing test page...")
                 encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, testOptions, effectiveDpi)
@@ -425,9 +463,9 @@ class MainActivity : ComponentActivity() {
                     val frac = if (total > 0) 0.3f + 0.7f * (sent.toFloat() / total) else 0.5f
                     printProgress = PrintProgressUi(true, frac, lbl)
                 }
-                recordHistory("Nozzle Check Test Page", testOptions, encoded.combinedPwgFile.length(), res)
+                recordHistory("Nozzle Check", testOptions, encoded.combinedPwgFile.length(), res)
             } catch (t: Throwable) {
-                recordHistory("Nozzle Check Test Page", testOptions, 0L, Result.failure(t))
+                recordHistory("Nozzle Check", testOptions, 0L, Result.failure(t))
             } finally {
                 encoded?.cleanup()
                 printProgress = PrintProgressUi(false)
@@ -558,12 +596,12 @@ class MainActivity : ComponentActivity() {
         phoneIp = netInfo.phoneIp
         if (netInfo.subnetPrefix == null) {
             if (userInitiated) {
-                lanDiscoveryNote = "Connect to Wi-Fi first to find a remote print server."
+                lanDiscoveryNote = "Connect to Wi-Fi to search"
             }
             return
         }
         isScanningServer = true
-        lanDiscoveryNote = "Scanning ${netInfo.subnetPrefix}.x for remote print server..."
+        lanDiscoveryNote = "Scanning ${netInfo.subnetPrefix}.x..."
         lifecycleScope.launch {
             try {
                 val found = LanDiscovery.scanForBridgeServer()
@@ -575,10 +613,10 @@ class MainActivity : ComponentActivity() {
                         )
                         saveSettings(updated, showMessage = false)
                     }
-                    lanDiscoveryNote = "Found remote print server at ${found.host}:8080"
+                    lanDiscoveryNote = "Server: ${found.host}:8080"
                 } else {
                     lanDiscoveryNote = if (userInitiated) {
-                        "No remote print server on ${netInfo.subnetPrefix}.x (not needed for USB-C cable printing)."
+                        "No server found on ${netInfo.subnetPrefix}.x"
                     } else {
                         null
                     }
@@ -590,6 +628,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadSavedSettings() {
+        val rawTheme = prefs.getString("theme_mode", AppThemeMode.SYSTEM.name).orEmpty()
+        themeMode = runCatching { AppThemeMode.valueOf(rawTheme) }.getOrDefault(AppThemeMode.SYSTEM)
         val hasCustomUrls = prefs.getBoolean("user_configured_urls", false)
         val rawWs = if (hasCustomUrls) prefs.getString("ws_url", "").orEmpty() else ""
         val rawHttp = if (hasCustomUrls) prefs.getString("http_url", "").orEmpty() else ""
@@ -615,7 +655,7 @@ class MainActivity : ComponentActivity() {
             .putString("http_pass", newSettings.httpPassword)
             .apply()
         if (showMessage) {
-            statusMessage = "Remote print settings saved"
+            statusMessage = "Settings saved"
         }
     }
 }
