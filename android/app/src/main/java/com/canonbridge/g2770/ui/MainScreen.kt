@@ -5,42 +5,48 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
@@ -55,16 +61,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -76,10 +77,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -88,9 +90,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,12 +113,16 @@ import com.canonbridge.g2770.model.PrintOptions
 import com.canonbridge.g2770.model.PrinterSnapshot
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
+import java.text.DateFormat
+import java.util.Date
 
-// Clean Apple iOS Light Print Sheet palette
+// Official Apple iOS Light Print Sheet palette
 private val CanvasBg = Color(0xFFF2F2F7)
 private val CardWhite = Color(0xFFFFFFFF)
+private val SubPanelBg = Color(0xFFFAFAFC)
 private val TrackFill = Color(0xFFE9E9EE)
 private val DividerHairline = Color(0xFFE5E5EA)
+private val BorderInput = Color(0xFFC7C7CC)
 private val TextPrimary = Color(0xFF1C1C1E)
 private val TextSecondary = Color(0xFF6C6C70)
 
@@ -133,8 +143,18 @@ private val AppleLightColors = lightColorScheme(
     surfaceVariant = TrackFill,
     onBackground = TextPrimary,
     onSurface = TextPrimary,
-    outline = DividerHairline
+    outline = BorderInput
 )
+
+private val AppleTypography = Typography(
+    titleLarge = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary),
+    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary),
+    bodyLarge = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Normal, color = TextPrimary),
+    bodyMedium = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Normal, color = TextSecondary),
+    labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
+)
+
+private val TabularNumStyle = TextStyle(fontFeatureSettings = "tnum")
 
 data class PrintProgressUi(
     val active: Boolean = false,
@@ -144,7 +164,7 @@ data class PrintProgressUi(
 
 data class BridgeSettingsUi(
     val wsUrl: String = "",
-    val deviceId: String = "device1",
+    val deviceId: String = "printer-1",
     val deviceToken: String = "",
     val httpBaseUrl: String = "",
     val httpUsername: String = "admin",
@@ -161,7 +181,10 @@ fun CanonBridgeAppScreen(
     options: PrintOptions,
     printProgress: PrintProgressUi,
     lastStatusMessage: String?,
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
     showDuplexStep2Dialog: Boolean,
+    duplexOddPageWarning: Boolean,
     jobs: List<PrintJobHistoryItem>,
     logs: List<String>,
     bridgeRunning: Boolean,
@@ -173,12 +196,13 @@ fun CanonBridgeAppScreen(
     onPickFile: () -> Unit,
     onGrantUsbPermission: () -> Unit,
     onRefreshPrinter: () -> Unit,
-    onSoftResetPrinter: () -> Unit,
+    onResetPrinterConnection: () -> Unit,
     onPrintTestPage: () -> Unit,
     onPreviewPageChange: (Int) -> Unit,
     onOptionsChange: (PrintOptions) -> Unit,
     onStartPrint: () -> Unit,
     onCancelPrint: () -> Unit,
+    onDismissStatus: () -> Unit,
     onDismissDuplexDialog: () -> Unit,
     onConfirmEvenStep: () -> Unit,
     onSaveBridgeSettings: (BridgeSettingsUi) -> Unit,
@@ -186,8 +210,27 @@ fun CanonBridgeAppScreen(
     onScanForServer: () -> Unit,
     onOpenSystemPrintSettings: () -> Unit
 ) {
-    MaterialTheme(colorScheme = AppleLightColors) {
-        var selectedTab by remember { mutableIntStateOf(0) }
+    MaterialTheme(colorScheme = AppleLightColors, typography = AppleTypography) {
+        var overflowExpanded by remember { mutableStateOf(false) }
+        var setupDraft by remember { mutableStateOf(bridgeSettings) }
+        var lastSyncedUrls by remember { mutableStateOf(bridgeSettings.httpBaseUrl to bridgeSettings.wsUrl) }
+
+        LaunchedEffect(bridgeSettings) {
+            val incoming = bridgeSettings.httpBaseUrl to bridgeSettings.wsUrl
+            if (incoming != lastSyncedUrls) {
+                setupDraft = setupDraft.copy(
+                    httpBaseUrl = bridgeSettings.httpBaseUrl,
+                    wsUrl = bridgeSettings.wsUrl
+                )
+                lastSyncedUrls = incoming
+            }
+        }
+
+        val dotColor = when {
+            printer.usbAttached && printer.permissionGranted && !printer.paperEmpty && !printer.portError -> AppleGreen
+            printer.usbAttached -> AppleOrange
+            else -> TextSecondary
+        }
 
         Scaffold(
             containerColor = CanvasBg,
@@ -196,38 +239,63 @@ fun CanonBridgeAppScreen(
                     Column {
                         TopAppBar(
                             title = {
-                                Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
                                     Text(
                                         "Canon G2770",
                                         fontWeight = FontWeight.SemiBold,
-                                        fontSize = 20.sp,
-                                        color = TextPrimary
-                                    )
-                                    Text(
-                                        when {
-                                            printer.usbAttached && printer.permissionGranted -> "Connected via USB-C"
-                                            printer.usbAttached -> "Waiting for USB Permission"
-                                            else -> "Plug Printer Cable to Start"
-                                        },
-                                        fontSize = 12.sp,
-                                        color = if (printer.usbAttached && printer.permissionGranted) AppleGreen else TextSecondary
+                                        fontSize = 19.sp,
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             },
                             colors = TopAppBarDefaults.topAppBarColors(containerColor = CardWhite),
                             actions = {
                                 IconButton(onClick = onRefreshPrinter) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Refresh printer", tint = AppleBlue)
-                                }
-                                IconButton(
-                                    onClick = onSoftResetPrinter,
-                                    enabled = printer.usbAttached && printer.permissionGranted
-                                ) {
                                     Icon(
-                                        Icons.Default.RestartAlt,
-                                        contentDescription = "Reset printer",
-                                        tint = if (printer.usbAttached && printer.permissionGranted) TextSecondary else DividerHairline
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Refresh printer",
+                                        tint = AppleBlue
                                     )
+                                }
+                                Box {
+                                    IconButton(onClick = { overflowExpanded = true }) {
+                                        Icon(
+                                            Icons.Default.MoreVert,
+                                            contentDescription = "Printer actions",
+                                            tint = TextSecondary
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = overflowExpanded,
+                                        onDismissRequest = { overflowExpanded = false },
+                                        modifier = Modifier.background(CardWhite)
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Print Test Page", color = TextPrimary) },
+                                            enabled = printer.usbAttached && printer.permissionGranted && !printProgress.active,
+                                            onClick = {
+                                                overflowExpanded = false
+                                                onPrintTestPage()
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Reset Printer Connection", color = TextPrimary) },
+                                            enabled = printer.usbAttached && printer.permissionGranted && !printProgress.active,
+                                            onClick = {
+                                                overflowExpanded = false
+                                                onResetPrinterConnection()
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         )
@@ -236,52 +304,10 @@ fun CanonBridgeAppScreen(
                 }
             },
             bottomBar = {
-                Surface(color = CardWhite) {
-                    Column {
-                        HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
-                        NavigationBar(containerColor = CardWhite, tonalElevation = 0.dp) {
-                            NavigationBarItem(
-                                selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Default.Print, contentDescription = null) },
-                                label = { Text("Print", fontWeight = if (selectedTab == 0) FontWeight.SemiBold else FontWeight.Normal) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = AppleBlue,
-                                    selectedTextColor = AppleBlue,
-                                    indicatorColor = AppleBlueTint,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                )
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
-                                label = { Text("Activity", fontWeight = if (selectedTab == 1) FontWeight.SemiBold else FontWeight.Normal) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = AppleBlue,
-                                    selectedTextColor = AppleBlue,
-                                    indicatorColor = AppleBlueTint,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                )
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                label = { Text("Setup", fontWeight = if (selectedTab == 2) FontWeight.SemiBold else FontWeight.Normal) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = AppleBlue,
-                                    selectedTextColor = AppleBlue,
-                                    indicatorColor = AppleBlueTint,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                )
-                            )
-                        }
-                    }
-                }
+                AppleBottomBar(
+                    selectedTab = selectedTab,
+                    onSelectTab = onSelectTab
+                )
             }
         ) { innerPadding ->
             Column(
@@ -289,11 +315,11 @@ fun CanonBridgeAppScreen(
                     .padding(innerPadding)
                     .fillMaxSize()
             ) {
-                PrinterStatusCard(
-                    printer = printer,
-                    onGrantPermission = onGrantUsbPermission,
-                    onTestPage = onPrintTestPage,
-                    busy = printProgress.active
+                GlobalActivityBanner(
+                    printProgress = printProgress,
+                    lastStatusMessage = lastStatusMessage,
+                    onCancelPrint = onCancelPrint,
+                    onDismissStatus = onDismissStatus
                 )
 
                 when (selectedTab) {
@@ -303,22 +329,28 @@ fun CanonBridgeAppScreen(
                         previewBitmap = previewBitmap,
                         previewPageIndex = previewPageIndex,
                         options = options,
-                        printProgress = printProgress,
-                        lastStatusMessage = lastStatusMessage,
+                        busy = printProgress.active,
+                        hasRemoteServer = bridgeSettings.httpBaseUrl.isNotBlank(),
+                        onGrantPermission = onGrantUsbPermission,
+                        onTestPage = onPrintTestPage,
                         onPickFile = onPickFile,
                         onPreviewPageChange = onPreviewPageChange,
                         onOptionsChange = onOptionsChange,
-                        onStartPrint = onStartPrint,
-                        onCancelPrint = onCancelPrint
+                        onStartPrint = onStartPrint
                     )
-                    1 -> ActivityTab(jobs = jobs, logs = logs)
+                    1 -> HistoryTab(jobs = jobs, logs = logs)
                     2 -> SetupTab(
-                        settings = bridgeSettings,
+                        printer = printer,
+                        options = options,
+                        draft = setupDraft,
+                        onDraftChange = { setupDraft = it },
                         bridgeRunning = bridgeRunning,
                         bridgeStatusText = bridgeStatusText,
                         phoneIp = phoneIp,
                         isScanningServer = isScanningServer,
                         lanDiscoveryNote = lanDiscoveryNote,
+                        onOptionsChange = onOptionsChange,
+                        onResetPrinterConnection = onResetPrinterConnection,
                         onSaveSettings = onSaveBridgeSettings,
                         onToggleBridge = onToggleBridgeService,
                         onScanForServer = onScanForServer,
@@ -335,33 +367,219 @@ fun CanonBridgeAppScreen(
                         Text(
                             "Front Sides Done — Flip Paper",
                             fontWeight = FontWeight.SemiBold,
+                            fontSize = 18.sp,
                             color = TextPrimary
                         )
                     },
                     text = {
-                        Text(
-                            "1. Take the printed pages from the output tray.\n" +
-                                "2. Place the stack face-down back into the rear paper tray.\n" +
-                                "3. Tap 'Print Back Sides' below, then tap Print Now.",
-                            color = TextSecondary,
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp
-                        )
+                        Column(
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "1. Take the printed pages from the output tray.\n" +
+                                    "2. Turn the stack face-down and place it in the rear paper tray with the top edge entering first.\n" +
+                                    "3. Tap 'Print Back Sides' below to print the reverse sides now.",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp
+                            )
+                            if (duplexOddPageWarning) {
+                                Surface(color = AppleOrangeTint, shape = RoundedCornerShape(10.dp)) {
+                                    Text(
+                                        "Note: Your document has an odd number of pages, so the last sheet stays one-sided.",
+                                        fontSize = 13.sp,
+                                        color = TextPrimary,
+                                        modifier = Modifier.padding(10.dp),
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                            }
+                        }
                     },
                     confirmButton = {
                         Button(
                             onClick = onConfirmEvenStep,
+                            shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AppleBlue)
                         ) {
-                            Text("Print Back Sides")
+                            Text("Print Back Sides", fontWeight = FontWeight.SemiBold)
                         }
                     },
                     dismissButton = {
                         TextButton(onClick = onDismissDuplexDialog) {
-                            Text("Done", color = TextSecondary)
+                            Text("Skip", color = TextSecondary)
                         }
                     }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppleBottomBar(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit
+) {
+    Surface(color = CardWhite) {
+        Column(modifier = Modifier.navigationBarsPadding()) {
+            HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppleTabItem(
+                    selected = selectedTab == 0,
+                    icon = Icons.Default.Print,
+                    label = "Print",
+                    onClick = { onSelectTab(0) },
+                    modifier = Modifier.weight(1f)
+                )
+                AppleTabItem(
+                    selected = selectedTab == 1,
+                    icon = Icons.AutoMirrored.Filled.List,
+                    label = "History",
+                    onClick = { onSelectTab(1) },
+                    modifier = Modifier.weight(1f)
+                )
+                AppleTabItem(
+                    selected = selectedTab == 2,
+                    icon = Icons.Default.Settings,
+                    label = "Setup",
+                    onClick = { onSelectTab(2) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppleTabItem(
+    selected: Boolean,
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint = if (selected) AppleBlue else TextSecondary
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            label,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun GlobalActivityBanner(
+    printProgress: PrintProgressUi,
+    lastStatusMessage: String?,
+    onCancelPrint: () -> Unit,
+    onDismissStatus: () -> Unit
+) {
+    if (printProgress.active) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, AppleBlue),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        printProgress.label,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AppleBlue,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onCancelPrint,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Stop", color = AppleRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { printProgress.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = AppleBlue,
+                    trackColor = TrackFill
+                )
+            }
+        }
+    } else if (!lastStatusMessage.isNullOrBlank()) {
+        val isErr = lastStatusMessage.startsWith("Error", ignoreCase = true) ||
+            lastStatusMessage.startsWith("Failed", ignoreCase = true) ||
+            lastStatusMessage.startsWith("Could not", ignoreCase = true)
+        val isDone = lastStatusMessage.startsWith("Printed", ignoreCase = true)
+        val bg = when {
+            isErr -> AppleRedTint
+            isDone -> AppleGreenTint
+            else -> AppleBlueTint
+        }
+        val fg = when {
+            isErr -> AppleRed
+            isDone -> Color(0xFF1E7E34)
+            else -> TextPrimary
+        }
+        Surface(
+            color = bg,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    lastStatusMessage,
+                    fontSize = 13.sp,
+                    color = fg,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismissStatus, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Dismiss message",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }
@@ -390,11 +608,10 @@ private fun PrinterStatusCard(
         hasError -> AppleRed
         else -> AppleGreen
     }
+    val friendlyReason = humanizeStateReasons(printer.stateReasons)
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = CardWhite),
         shape = RoundedCornerShape(16.dp),
         border = if (needsPerm) BorderStroke(1.5.dp, AppleBlue) else BorderStroke(0.5.dp, DividerHairline),
@@ -409,7 +626,7 @@ private fun PrinterStatusCard(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(38.dp)
                             .clip(CircleShape)
                             .background(badgeBg),
                         contentAlignment = Alignment.Center
@@ -418,7 +635,7 @@ private fun PrinterStatusCard(
                             imageVector = if (isReady) Icons.Default.CheckCircle else Icons.Default.Usb,
                             contentDescription = null,
                             tint = badgeFg,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(21.dp)
                         )
                     }
                     Spacer(Modifier.width(12.dp))
@@ -440,12 +657,13 @@ private fun PrinterStatusCard(
                         Text(
                             text = when {
                                 !printer.usbAttached -> "Plug your Canon G2770 into this phone with USB-C"
-                                needsPerm -> "Tap the blue button to let this app print"
-                                printer.stateReasons.isNotBlank() -> printer.stateReasons
+                                needsPerm && printer.permissionDenied -> "Declined — tap Allow USB, then choose OK"
+                                needsPerm -> "Tap the blue button to connect your printer"
+                                friendlyReason.isNotBlank() -> friendlyReason
                                 else -> printer.deviceName.ifBlank { "Canon PIXMA G2770" }
                             },
                             fontSize = 13.sp,
-                            color = TextSecondary,
+                            color = if (needsPerm && printer.permissionDenied) AppleOrange else TextSecondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -469,10 +687,10 @@ private fun PrinterStatusCard(
                             onClick = onTestPage,
                             enabled = !busy,
                             shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, DividerHairline),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            border = BorderStroke(1.dp, AppleBlue.copy(alpha = 0.35f)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                         ) {
-                            Text("Test Print", fontSize = 13.sp, color = AppleBlue, fontWeight = FontWeight.Medium)
+                            Text("Test Page", fontSize = 13.sp, color = AppleBlue, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -482,14 +700,15 @@ private fun PrinterStatusCard(
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 Spacer(Modifier.height(10.dp))
+                val pairs = printer.markerNames.zip(printer.markerLevels).take(6)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    printer.markerNames.zip(printer.markerLevels).take(6).chunked(4).forEach { rowItems ->
+                    pairs.chunked(4).forEach { rowItems ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             rowItems.forEach { (name, rawLvl) ->
-                                val shortName = name.take(10)
+                                val shortName = friendlyMarkerName(name)
                                 val label = when {
                                     rawLvl >= 0 -> "$shortName ${rawLvl.coerceIn(0, 100)}%"
                                     rawLvl == -3 -> "$shortName OK"
@@ -513,6 +732,7 @@ private fun PrinterStatusCard(
                                         fontSize = 11.sp,
                                         color = TextSecondary,
                                         fontWeight = FontWeight.Medium,
+                                        style = TabularNumStyle,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -528,6 +748,9 @@ private fun PrinterStatusCard(
                                     )
                                 }
                             }
+                            repeat(4 - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -536,7 +759,6 @@ private fun PrinterStatusCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PrintTab(
     printer: PrinterSnapshot,
@@ -544,25 +766,46 @@ private fun PrintTab(
     previewBitmap: Bitmap?,
     previewPageIndex: Int,
     options: PrintOptions,
-    printProgress: PrintProgressUi,
-    lastStatusMessage: String?,
+    busy: Boolean,
+    hasRemoteServer: Boolean,
+    onGrantPermission: () -> Unit,
+    onTestPage: () -> Unit,
     onPickFile: () -> Unit,
     onPreviewPageChange: (Int) -> Unit,
     onOptionsChange: (PrintOptions) -> Unit,
-    onStartPrint: () -> Unit,
-    onCancelPrint: () -> Unit
+    onStartPrint: () -> Unit
 ) {
     var showMoreOptions by remember { mutableStateOf(false) }
     val highlightStep1 = selectedDoc == null
 
+    val rangeError = remember(options.pageRanges, selectedDoc?.pageCount) {
+        if (options.pageRanges.isBlank()) {
+            null
+        } else {
+            val total = selectedDoc?.pageCount ?: 999
+            runCatching {
+                val parsed = PageSelector.selectZeroBasedPages(total, options.pageRanges, options.pageSet, options.pageOrder)
+                if (selectedDoc != null && parsed.isEmpty()) "No pages match selection" else null
+            }.getOrElse { it.message ?: "Use format like 1-5, 8" }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Step 1: Choose Document / Preview
+        PrinterStatusCard(
+            printer = printer,
+            onGrantPermission = onGrantPermission,
+            onTestPage = onTestPage,
+            busy = busy
+        )
+
+        // Document / Preview Card
         Card(
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             shape = RoundedCornerShape(16.dp),
@@ -596,7 +839,7 @@ private fun PrintTab(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = selectedDoc?.displayName ?: "Choose a PDF or Photo",
+                            text = selectedDoc?.displayName ?: "Choose PDF or Photo",
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp,
                             color = if (highlightStep1) AppleBlue else TextPrimary,
@@ -618,7 +861,7 @@ private fun PrintTab(
                                 "Photo · Tap to change"
                             }
                         } else {
-                            "Or open any file & tap Share → Canon G2770"
+                            "Or open any app and tap Share → Canon G2770"
                         }
                         Text(sub, fontSize = 13.sp, color = TextSecondary)
                     }
@@ -627,19 +870,24 @@ private fun PrintTab(
 
                 if (previewBitmap != null) {
                     Spacer(Modifier.height(12.dp))
+                    val ratio = (previewBitmap.width.toFloat() / previewBitmap.height.coerceAtLeast(1).toFloat())
+                        .coerceIn(0.45f, 2.2f)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(220.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(CanvasBg)
-                            .padding(10.dp),
+                            .padding(12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
                             color = Color.White,
-                            shadowElevation = 2.dp,
-                            shape = RoundedCornerShape(4.dp)
+                            shadowElevation = 3.dp,
+                            shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(ratio, matchHeightConstraintsFirst = true)
                         ) {
                             Image(
                                 bitmap = previewBitmap.asImageBitmap(),
@@ -653,14 +901,14 @@ private fun PrintTab(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.Center,
+                                .padding(top = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedButton(
                                 onClick = { onPreviewPageChange((previewPageIndex - 1).coerceAtLeast(0)) },
                                 enabled = previewPageIndex > 0,
                                 shape = RoundedCornerShape(18.dp),
+                                border = BorderStroke(1.dp, BorderInput),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
                                 Icon(Icons.Default.ChevronLeft, contentDescription = "Previous page", modifier = Modifier.size(18.dp))
@@ -671,12 +919,17 @@ private fun PrintTab(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = TextPrimary,
-                                modifier = Modifier.padding(horizontal = 14.dp)
+                                style = TabularNumStyle,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
                             )
                             OutlinedButton(
                                 onClick = { onPreviewPageChange((previewPageIndex + 1).coerceAtMost(selectedDoc.pageCount - 1)) },
                                 enabled = previewPageIndex < selectedDoc.pageCount - 1,
                                 shape = RoundedCornerShape(18.dp),
+                                border = BorderStroke(1.dp, BorderInput),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
                                 Text("Next", fontSize = 13.sp)
@@ -688,7 +941,7 @@ private fun PrintTab(
             }
         }
 
-        // Step 2: Clean Apple-style Grouped Print Options (No DPI clutter)
+        // Apple Grouped Print Options
         Card(
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             shape = RoundedCornerShape(16.dp),
@@ -696,7 +949,6 @@ private fun PrintTab(
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                // Color Segmented Row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -715,7 +967,6 @@ private fun PrintTab(
 
                 HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
 
-                // Copies Stepper Row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -748,6 +999,7 @@ private fun PrintTab(
                             modifier = Modifier.padding(horizontal = 16.dp),
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp,
+                            style = TabularNumStyle,
                             color = TextPrimary
                         )
                         Box(
@@ -767,18 +1019,44 @@ private fun PrintTab(
 
                 HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
 
-                // Paper Size Row
                 AppleMenuRow(
                     title = "Paper Size",
                     valueText = options.paperSize.label,
                     items = PaperSize.values().toList(),
+                    selectedItem = options.paperSize,
                     itemLabel = { it.label },
                     onSelect = { onOptionsChange(options.copy(paperSize = it)) }
                 )
 
+                if (hasRemoteServer || options.transport == TransportPreference.CLOUD_BRIDGE) {
+                    HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Send Via", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                        val isRemote = options.transport == TransportPreference.CLOUD_BRIDGE
+                        AppleSegmentedControl(
+                            items = listOf(false, true),
+                            selected = isRemote,
+                            label = { if (it) "Remote" else "USB Cable" },
+                            onSelect = { remote ->
+                                onOptionsChange(
+                                    options.copy(
+                                        transport = if (remote) TransportPreference.CLOUD_BRIDGE else TransportPreference.AUTO
+                                    )
+                                )
+                            }
+                        )
+                    }
+                }
+
                 HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
 
-                // Expandable Advanced Options (keeps first screen calm and readable for anyone)
+                // Expandable More Options
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -787,15 +1065,17 @@ private fun PrintTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text("Two-Sided, Pages & Paper Type", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = AppleBlue)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("More Options", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = AppleBlue)
                         val summary = buildString {
                             append(options.mediaType.label)
-                            if (options.pageSet != PageSet.ALL) append(" · ${options.pageSet.label}")
+                            if (options.pageSet != PageSet.ALL) append(" · ${options.pageSet.label} pages")
+                            if (options.pageOrder == PageOrder.REVERSE) append(" · Reverse")
                             if (options.pageRanges.isNotBlank()) append(" · p.${options.pageRanges}")
                         }
                         Text(summary, fontSize = 12.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Icon(
                         imageVector = if (showMoreOptions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = null,
@@ -807,59 +1087,88 @@ private fun PrintTab(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFFFAFAFC))
+                            .background(SubPanelBg)
                     ) {
                         HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                         AppleMenuRow(
                             title = "Paper Type",
                             valueText = options.mediaType.label,
                             items = MediaType.values().toList(),
+                            selectedItem = options.mediaType,
                             itemLabel = { it.label },
                             onSelect = { onOptionsChange(options.copy(mediaType = it)) }
                         )
+
                         HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
+
                         Column(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("Two-Sided Helper & Page Order", fontSize = 13.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PageSet.values().forEach { ps ->
-                                    FilterChip(
-                                        selected = options.pageSet == ps,
-                                        onClick = { onOptionsChange(options.copy(pageSet = ps)) },
-                                        label = { Text(ps.label) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = AppleBlue,
-                                            selectedLabelColor = Color.White
-                                        )
-                                    )
-                                }
-                                PageOrder.values().forEach { ord ->
-                                    FilterChip(
-                                        selected = options.pageOrder == ord,
-                                        onClick = { onOptionsChange(options.copy(pageOrder = ord)) },
-                                        label = { Text("Order: ${ord.label}") },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = AppleBlue,
-                                            selectedLabelColor = Color.White
-                                        )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Pages", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                AppleSegmentedControl(
+                                    items = PageSet.values().toList(),
+                                    selected = options.pageSet,
+                                    label = { it.label },
+                                    onSelect = { onOptionsChange(options.copy(pageSet = it)) }
+                                )
+                            }
+
+                            if (options.pageSet == PageSet.ODD) {
+                                Surface(color = AppleBlueTint, shape = RoundedCornerShape(10.dp)) {
+                                    Text(
+                                        "Two-sided printing: Prints odd pages first, then guides you to flip the paper stack.",
+                                        fontSize = 12.sp,
+                                        color = TextPrimary,
+                                        modifier = Modifier.padding(10.dp),
+                                        lineHeight = 17.sp
                                     )
                                 }
                             }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Order", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                AppleSegmentedControl(
+                                    items = PageOrder.values().toList(),
+                                    selected = options.pageOrder,
+                                    label = { it.label },
+                                    onSelect = { onOptionsChange(options.copy(pageOrder = it)) }
+                                )
+                            }
+
                             OutlinedTextField(
                                 value = options.pageRanges,
                                 onValueChange = { onOptionsChange(options.copy(pageRanges = it)) },
                                 label = { Text("Specific Pages (e.g. 1-5, 8)") },
                                 singleLine = true,
+                                isError = rangeError != null,
+                                supportingText = rangeError?.let { err ->
+                                    { Text(err, color = AppleRed, fontSize = 12.sp) }
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Ascii,
+                                    imeAction = ImeAction.Done
+                                ),
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = AppleBlue,
-                                    unfocusedBorderColor = DividerHairline
+                                    unfocusedBorderColor = BorderInput,
+                                    errorBorderColor = AppleRed
                                 )
                             )
                         }
+
                         HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -867,122 +1176,80 @@ private fun PrintTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Fit Whole Page Inside Margins", fontSize = 15.sp, color = TextPrimary)
+                            Text(
+                                "Fit Whole Page Inside Margins",
+                                fontSize = 15.sp,
+                                color = TextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(12.dp))
                             Switch(
                                 checked = options.fitToPage,
                                 onCheckedChange = { onOptionsChange(options.copy(fitToPage = it)) },
-                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AppleGreen)
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = AppleGreen,
+                                    uncheckedThumbColor = Color.White,
+                                    uncheckedTrackColor = TrackFill,
+                                    uncheckedBorderColor = Color.Transparent
+                                )
                             )
                         }
-                        HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
-                        AppleMenuRow(
-                            title = "Connection Mode",
-                            valueText = options.transport.label,
-                            items = TransportPreference.values().toList(),
-                            itemLabel = { it.label },
-                            onSelect = { onOptionsChange(options.copy(transport = it)) }
-                        )
                     }
                 }
             }
         }
 
-        // Primary Action CTA
-        if (printProgress.active) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, AppleBlue)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(printProgress.label, fontSize = 15.sp, color = AppleBlue, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(
-                        progress = { printProgress.progress.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                        color = AppleBlue,
-                        trackColor = TrackFill
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = onCancelPrint,
-                        colors = ButtonDefaults.buttonColors(containerColor = AppleRed),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Text("Stop Printing", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        } else {
-            val usbReady = printer.usbAttached && printer.permissionGranted
-            val canPrint = selectedDoc != null && (options.transport == TransportPreference.CLOUD_BRIDGE || usbReady)
-            val buttonLabel = when {
-                options.transport == TransportPreference.CLOUD_BRIDGE && selectedDoc != null -> "Send to Bridge Server"
-                selectedDoc == null -> "Choose a PDF or Photo Above"
-                !printer.usbAttached -> "Connect USB Printer Cable"
-                !printer.permissionGranted -> "Tap 'Allow USB' Above First"
-                else -> "Print Now"
-            }
-            Button(
-                onClick = onStartPrint,
-                enabled = canPrint,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AppleBlue,
-                    contentColor = Color.White,
-                    disabledContainerColor = DividerHairline,
-                    disabledContentColor = TextSecondary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.width(10.dp))
-                Text(buttonLabel, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            }
+        // Primary CTA Button
+        val usbReady = printer.usbAttached && printer.permissionGranted
+        val isRemote = options.transport == TransportPreference.CLOUD_BRIDGE
+        val canPrint = !busy && selectedDoc != null && rangeError == null && (isRemote || usbReady)
+        val buttonLabel = when {
+            isRemote && selectedDoc != null -> "Send to Remote Printer"
+            selectedDoc == null -> "Select a PDF or Photo"
+            rangeError != null -> "Fix Page Range"
+            !printer.usbAttached -> "Connect Printer Cable"
+            !printer.permissionGranted -> "Allow USB to Print"
+            else -> "Print"
         }
 
-        if (!lastStatusMessage.isNullOrBlank()) {
-            val isErr = lastStatusMessage.startsWith("Error", ignoreCase = true) ||
-                lastStatusMessage.startsWith("Failed", ignoreCase = true)
-            Surface(
-                color = if (isErr) AppleRedTint else AppleBlueTint,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    lastStatusMessage,
-                    fontSize = 13.sp,
-                    color = if (isErr) AppleRed else TextPrimary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    textAlign = TextAlign.Center
-                )
-            }
+        Button(
+            onClick = onStartPrint,
+            enabled = canPrint,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AppleBlue,
+                contentColor = Color.White,
+                disabledContainerColor = DividerHairline,
+                disabledContentColor = TextSecondary
+            ),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 54.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(21.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(buttonLabel, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
     }
 }
 
 @Composable
-private fun ActivityTab(
+private fun HistoryTab(
     jobs: List<PrintJobHistoryItem>,
     logs: List<String>
 ) {
     var showLogs by remember { mutableStateOf(false) }
+    val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(vertical = 8.dp)
+        contentPadding = PaddingValues(vertical = 10.dp)
     ) {
         item {
             Text(
@@ -1001,7 +1268,7 @@ private fun ActivityTab(
                     border = BorderStroke(0.5.dp, DividerHairline)
                 ) {
                     Text(
-                        "No prints yet. Pick a PDF or photo on the Print tab or tap Test Print above.",
+                        "No prints yet. Pick a PDF or photo on the Print tab to begin.",
                         modifier = Modifier.padding(16.dp),
                         fontSize = 14.sp,
                         color = TextSecondary
@@ -1010,6 +1277,7 @@ private fun ActivityTab(
             }
         } else {
             items(jobs, key = { it.id }) { j ->
+                val timeStr = remember(j.timestampMs) { timeFormat.format(Date(j.timestampMs)) }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CardWhite),
                     shape = RoundedCornerShape(14.dp),
@@ -1036,8 +1304,24 @@ private fun ActivityTab(
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(j.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(j.summary, fontSize = 13.sp, color = TextSecondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    j.title,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(timeStr, fontSize = 12.sp, color = TextSecondary, style = TabularNumStyle)
+                            }
+                            Text(j.summary, fontSize = 13.sp, color = TextSecondary, style = TabularNumStyle)
                             Text(j.detail, fontSize = 12.sp, color = if (j.status == "error") AppleRed else AppleGreen)
                         }
                     }
@@ -1061,7 +1345,13 @@ private fun ActivityTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Technical USB Diagnostics (${logs.size})", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = AppleBlue)
+                        Text(
+                            "Technical USB Diagnostics (${logs.size})",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = AppleBlue,
+                            modifier = Modifier.weight(1f)
+                        )
                         Icon(
                             imageVector = if (showLogs) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                             contentDescription = null,
@@ -1093,27 +1383,36 @@ private fun ActivityTab(
 
 @Composable
 private fun SetupTab(
-    settings: BridgeSettingsUi,
+    printer: PrinterSnapshot,
+    options: PrintOptions,
+    draft: BridgeSettingsUi,
+    onDraftChange: (BridgeSettingsUi) -> Unit,
     bridgeRunning: Boolean,
     bridgeStatusText: String,
     phoneIp: String?,
     isScanningServer: Boolean,
     lanDiscoveryNote: String?,
+    onOptionsChange: (PrintOptions) -> Unit,
+    onResetPrinterConnection: () -> Unit,
     onSaveSettings: (BridgeSettingsUi) -> Unit,
     onToggleBridge: (Boolean) -> Unit,
     onScanForServer: () -> Unit,
     onOpenPrintSettings: () -> Unit
 ) {
-    var draft by remember(settings) { mutableStateOf(settings) }
+    var showRemoteServer by remember {
+        mutableStateOf(draft.httpBaseUrl.isNotBlank() || draft.wsUrl.isNotBlank() || bridgeRunning)
+    }
+    var showUsbAdvanced by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Reassuring highlight for everyday users
+        // Reassuring USB Plug & Print highlight
         Surface(
             color = AppleBlueTint,
             shape = RoundedCornerShape(14.dp),
@@ -1123,7 +1422,7 @@ private fun SetupTab(
                 Icon(Icons.Default.Info, contentDescription = null, tint = AppleBlue, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    "For normal USB-C printing from this phone, no Wi-Fi, server, or IP address is needed.",
+                    "For everyday USB-C printing from this phone, just plug in the cable — no Wi-Fi, IP address, or account needed.",
                     fontSize = 13.sp,
                     color = TextPrimary,
                     lineHeight = 19.sp
@@ -1131,16 +1430,16 @@ private fun SetupTab(
             }
         }
 
-        // System Print Service Card
+        // Print Directly From Other Apps
         Card(
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(0.5.dp, DividerHairline)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Print Directly From Other Apps", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TextPrimary)
+                Text("Print From Other Apps", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TextPrimary)
                 Text(
-                    "Turn on 'Canon G2770 Print' once in Android Printing Settings so you can print directly inside WhatsApp, Chrome, Files, and Photos.",
+                    "In WhatsApp, Chrome, Files, or Gallery, tap Share → Canon G2770 Print. You can also enable System Printing below to use Android's built-in Print button.",
                     fontSize = 14.sp,
                     color = TextSecondary,
                     lineHeight = 20.sp
@@ -1149,139 +1448,233 @@ private fun SetupTab(
                     onClick = onOpenPrintSettings,
                     colors = ButtonDefaults.buttonColors(containerColor = AppleBlue),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
                 ) {
                     Text("Open Phone Print Settings", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        // Auto IP & LAN Bridge Card (No personal IPs baked in!)
+        // Collapsible Optional Remote / Wireless Print Relay
         Card(
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(0.5.dp, DividerHairline)
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Wifi, contentDescription = null, tint = AppleBlue)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Phone Wi-Fi & Bridge Server", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TextPrimary)
-                }
-                Surface(color = CanvasBg, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = if (phoneIp != null) "This Phone's Wi-Fi IP: $phoneIp" else "Wi-Fi IP: Not connected to Wi-Fi",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = TextPrimary
-                        )
-                        if (!lanDiscoveryNote.isNullOrBlank()) {
-                            Text(lanDiscoveryNote, fontSize = 12.sp, color = TextSecondary)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showRemoteServer = !showRemoteServer }
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.Wifi, contentDescription = null, tint = AppleBlue, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Optional: Remote Print Server", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TextPrimary)
+                            Text("Print over Wi-Fi using a companion server", fontSize = 12.sp, color = TextSecondary)
                         }
                     }
+                    Icon(
+                        imageVector = if (showRemoteServer) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = TextSecondary
+                    )
                 }
-                Button(
-                    onClick = onScanForServer,
-                    enabled = !isScanningServer,
-                    colors = ButtonDefaults.buttonColors(containerColor = AppleBlue),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(46.dp)
-                ) {
-                    if (isScanningServer) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Scanning Wi-Fi for Server...")
-                    } else {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Auto-Find Bridge Server on Wi-Fi", fontWeight = FontWeight.SemiBold)
+
+                AnimatedVisibility(visible = showRemoteServer) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SubPanelBg)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(color = CardWhite, shape = RoundedCornerShape(10.dp), border = BorderStroke(0.5.dp, DividerHairline), modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (phoneIp != null) "This Phone's Wi-Fi IP: $phoneIp" else "Wi-Fi IP: Not connected to Wi-Fi",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    style = TabularNumStyle,
+                                    color = TextPrimary
+                                )
+                                if (!lanDiscoveryNote.isNullOrBlank()) {
+                                    Text(lanDiscoveryNote, fontSize = 12.sp, color = TextSecondary)
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = onScanForServer,
+                            enabled = !isScanningServer,
+                            colors = ButtonDefaults.buttonColors(containerColor = AppleBlue),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
+                        ) {
+                            if (isScanningServer) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Scanning Wi-Fi...")
+                            } else {
+                                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Find Server on Wi-Fi", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Cloud, contentDescription = null, tint = AppleBlue, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Status: $bridgeStatusText", fontSize = 13.sp, color = TextSecondary)
+                        }
+
+                        OutlinedTextField(
+                            value = draft.httpBaseUrl,
+                            onValueChange = { onDraftChange(draft.copy(httpBaseUrl = it)) },
+                            label = { Text("Remote Server URL") },
+                            placeholder = { Text("http://<server-ip>:8080") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+                        OutlinedTextField(
+                            value = draft.httpUsername,
+                            onValueChange = { onDraftChange(draft.copy(httpUsername = it)) },
+                            label = { Text("Username") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Next),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+                        OutlinedTextField(
+                            value = draft.httpPassword,
+                            onValueChange = { onDraftChange(draft.copy(httpPassword = it)) },
+                            label = { Text("Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+                        OutlinedTextField(
+                            value = draft.wsUrl,
+                            onValueChange = { onDraftChange(draft.copy(wsUrl = it)) },
+                            label = { Text("Relay WebSocket URL") },
+                            placeholder = { Text("ws://<server-ip>:8080/ws/device") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+                        OutlinedTextField(
+                            value = draft.deviceId,
+                            onValueChange = { onDraftChange(draft.copy(deviceId = it)) },
+                            label = { Text("Printer ID") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+                        OutlinedTextField(
+                            value = draft.deviceToken,
+                            onValueChange = { onDraftChange(draft.copy(deviceToken = it)) },
+                            label = { Text("Access Key") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = AppleBlue, unfocusedBorderColor = BorderInput)
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onSaveSettings(draft) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, BorderInput),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Save", color = AppleBlue, fontWeight = FontWeight.Medium) }
+                            Button(
+                                onClick = {
+                                    onSaveSettings(draft)
+                                    onToggleBridge(!bridgeRunning)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = if (bridgeRunning) AppleRed else AppleBlue),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) { Text(if (bridgeRunning) "Turn Off" else "Turn On", fontWeight = FontWeight.SemiBold) }
+                        }
                     }
                 }
             }
         }
 
-        // Optional USB Relay Mode
+        // Collapsible Advanced USB Compatibility
         Card(
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(0.5.dp, DividerHairline)
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Cloud, contentDescription = null, tint = AppleBlue)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Optional Remote Server & Relay", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TextPrimary)
-                }
-                Text(
-                    "Status: $bridgeStatusText",
-                    fontSize = 13.sp,
-                    color = TextSecondary
-                )
-                OutlinedTextField(
-                    value = draft.wsUrl,
-                    onValueChange = { draft = draft.copy(wsUrl = it) },
-                    label = { Text("Relay WebSocket URL") },
-                    placeholder = { Text("ws://<server-ip>:8080/ws/device") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = draft.deviceId,
-                        onValueChange = { draft = draft.copy(deviceId = it) },
-                        label = { Text("Device ID") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = draft.deviceToken,
-                        onValueChange = { draft = draft.copy(deviceToken = it) },
-                        label = { Text("Device Token") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showUsbAdvanced = !showUsbAdvanced }
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Advanced USB Compatibility", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TextPrimary)
+                        Text("Mode: ${options.transport.label}", fontSize = 12.sp, color = TextSecondary)
+                    }
+                    Icon(
+                        imageVector = if (showUsbAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = TextSecondary
                     )
                 }
-                OutlinedTextField(
-                    value = draft.httpBaseUrl,
-                    onValueChange = { draft = draft.copy(httpBaseUrl = it) },
-                    label = { Text("Remote Print Server URL") },
-                    placeholder = { Text("https://print.yourdomain.com or http://<ip>:8080") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = draft.httpUsername,
-                        onValueChange = { draft = draft.copy(httpUsername = it) },
-                        label = { Text("Username") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = draft.httpPassword,
-                        onValueChange = { draft = draft.copy(httpPassword = it) },
-                        label = { Text("Password") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { onSaveSettings(draft) },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Save", color = AppleBlue) }
-                    Button(
-                        onClick = {
-                            onSaveSettings(draft)
-                            onToggleBridge(!bridgeRunning)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = if (bridgeRunning) AppleRed else AppleBlue),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text(if (bridgeRunning) "Stop Relay" else "Start Relay") }
+
+                AnimatedVisibility(visible = showUsbAdvanced) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SubPanelBg)
+                    ) {
+                        HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
+                        AppleMenuRow(
+                            title = "USB Protocol",
+                            valueText = options.transport.label,
+                            items = TransportPreference.values().toList(),
+                            selectedItem = options.transport,
+                            itemLabel = { it.label },
+                            onSelect = { onOptionsChange(options.copy(transport = it)) }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = DividerHairline)
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            OutlinedButton(
+                                onClick = onResetPrinterConnection,
+                                enabled = printer.usbAttached && printer.permissionGranted,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, BorderInput),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    "Reset Printer Connection",
+                                    color = if (printer.usbAttached && printer.permissionGranted) AppleBlue else TextSecondary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1310,14 +1703,15 @@ private fun <T> AppleSegmentedControl(
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (isSel) CardWhite else Color.Transparent)
                     .clickable { onSelect(item) }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     label(item),
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isSel) TextPrimary else TextSecondary
+                    color = if (isSel) TextPrimary else TextSecondary,
+                    maxLines = 1
                 )
             }
         }
@@ -1329,6 +1723,7 @@ private fun <T> AppleMenuRow(
     title: String,
     valueText: String,
     items: List<T>,
+    selectedItem: T,
     itemLabel: (T) -> String,
     onSelect: (T) -> Unit
 ) {
@@ -1342,14 +1737,26 @@ private fun <T> AppleMenuRow(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary,
+                modifier = Modifier.padding(end = 12.dp)
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
                 Text(
                     valueText,
                     fontSize = 15.sp,
                     color = TextSecondary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.widthIn(max = 200.dp)
                 )
                 Spacer(Modifier.width(4.dp))
                 Icon(Icons.Default.ChevronRight, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
@@ -1361,8 +1768,20 @@ private fun <T> AppleMenuRow(
             modifier = Modifier.background(CardWhite)
         ) {
             items.forEach { item ->
+                val isSelected = item == selectedItem
                 DropdownMenuItem(
-                    text = { Text(itemLabel(item), color = TextPrimary) },
+                    text = {
+                        Text(
+                            itemLabel(item),
+                            color = if (isSelected) AppleBlue else TextPrimary,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        { Icon(Icons.Default.Check, contentDescription = null, tint = AppleBlue, modifier = Modifier.size(18.dp)) }
+                    } else {
+                        null
+                    },
                     onClick = {
                         expanded = false
                         onSelect(item)
@@ -1371,4 +1790,34 @@ private fun <T> AppleMenuRow(
             }
         }
     }
+}
+
+private fun friendlyMarkerName(raw: String): String {
+    return when {
+        raw.contains("maint", ignoreCase = true) || raw.contains("waste", ignoreCase = true) -> "Maint."
+        raw.contains("black", ignoreCase = true) || raw.equals("bk", ignoreCase = true) || raw.equals("pgbk", ignoreCase = true) -> "Black"
+        raw.contains("cyan", ignoreCase = true) -> "Cyan"
+        raw.contains("magenta", ignoreCase = true) -> "Magenta"
+        raw.contains("yellow", ignoreCase = true) -> "Yellow"
+        else -> raw.trim().take(8)
+    }
+}
+
+private fun humanizeStateReasons(raw: String): String {
+    if (raw.isBlank()) return ""
+    val mapped = raw.split(",").mapNotNull { token ->
+        val t = token.trim().lowercase()
+        when {
+            t.isBlank() || t == "none" -> null
+            "media-needed" in t || "media-empty" in t -> "Load paper in rear tray"
+            "media-jam" in t -> "Paper jam detected"
+            "cover-open" in t || "door-open" in t -> "Close printer cover"
+            "marker-supply-empty" in t -> "Ink tank empty"
+            "marker-supply-low" in t -> "Ink level low"
+            "marker-waste" in t -> "Maintenance cartridge nearly full"
+            "offline" in t -> "Printer offline"
+            else -> t.replace("-", " ").replaceFirstChar { ch -> ch.uppercase() }
+        }
+    }.distinct()
+    return mapped.joinToString(" · ")
 }

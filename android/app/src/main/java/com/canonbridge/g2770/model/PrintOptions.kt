@@ -62,20 +62,20 @@ enum class QualityMode(val label: String, val dpi: Int, val ippQuality: Int) {
 
 enum class PageSet(val label: String) {
     ALL("All"),
-    ODD("Odd (1,3,5)"),
-    EVEN("Even (2,4,6)")
+    ODD("Odd"),
+    EVEN("Even")
 }
 
 enum class PageOrder(val label: String) {
-    NORMAL("1 -> N"),
+    NORMAL("First to Last"),
     REVERSE("Reverse")
 }
 
 enum class TransportPreference(val label: String) {
-    AUTO("Auto (IPP-USB / Canon IVEC)"),
-    IPP_USB("Force IPP-over-USB"),
-    CANON_IVEC("Force Canon IVEC"),
-    CLOUD_BRIDGE("Send via Cloud / Docker Server")
+    AUTO("Automatic (Recommended)"),
+    IPP_USB("Standard USB (IPP)"),
+    CANON_IVEC("Canon Direct USB"),
+    CLOUD_BRIDGE("Remote Server")
 }
 
 data class PrintOptions(
@@ -94,6 +94,7 @@ data class PrintOptions(
 data class PrinterSnapshot(
     val usbAttached: Boolean = false,
     val permissionGranted: Boolean = false,
+    val permissionDenied: Boolean = false,
     val probed: Boolean = false,
     val deviceName: String = "",
     val vidPid: String = "",

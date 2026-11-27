@@ -65,6 +65,13 @@ object DocumentPrintPipeline {
                     }
                 }
             } else {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                resolver.openInputStream(uri)?.use { input ->
+                    BitmapFactory.decodeStream(input, null, opts)
+                } ?: throw IllegalStateException("Cannot read selected file")
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                    throw IllegalArgumentException("Unsupported file type. Choose a PDF or image (JPG, PNG, WEBP).")
+                }
                 DocumentMetadata(displayName, false, 1, sizeBytes)
             }
         }
@@ -131,27 +138,85 @@ object DocumentPrintPipeline {
         val combinedFile = File.createTempFile("canon_test_all_", ".pwg", context.cacheDir)
         val singleFile = File.createTempFile("canon_test_p0_", ".pwg", context.cacheDir)
 
+        // Compact Canon-style nozzle check at native DPI (~26mm vertical footprint at 600 DPI):
+        // 1) Top PGBK block: staggered Excel-tab-like alignment grid in isolated black swaths
+        // 2) Below with clean white separation: paired Dark + Light Cyan, Magenta, Yellow strips
         val scale = dpi / 600f
-        val marginX = (60f * scale).coerceAtLeast(16f)
-        val topY = (24f * scale).coerceAtLeast(8f)
-        val barH = (48f * scale).coerceAtLeast(16f)
-        val gap = (12f * scale).coerceAtLeast(4f)
-        val bars = intArrayOf(Color.BLACK, Color.CYAN, Color.MAGENTA, Color.YELLOW)
-        val bmpHeight = minOf(heightPx, kotlin.math.ceil(topY + bars.size * barH + (bars.size - 1) * gap + 24f * scale).toInt().coerceAtLeast(64))
+        val topY = (84f * scale).coerceAtLeast(16f)
+        val blockW = (widthPx * 0.58f).coerceAtLeast(200f)
+        val startX = ((widthPx - blockW) * 0.5f).coerceAtLeast(36f * scale)
+        val endX = (startX + blockW).coerceAtMost(widthPx - 36f * scale)
+
+        val gridCols = 24
+        val gridRows = 6
+        val cellW = (endX - startX) / gridCols
+        val cellH = (22f * scale).coerceAtLeast(8f)
+        val gridH = gridRows * cellH
+        val stroke = (2.8f * scale).coerceAtLeast(1.5f)
+
+        val postBlackGap = (36f * scale).coerceAtLeast(12f)
+        val toneH = (44f * scale).coerceAtLeast(14f)
+        val colorGap = (20f * scale).coerceAtLeast(6f)
+        val bottomPad = (60f * scale).coerceAtLeast(16f)
+
+        val colorPairs = arrayOf(
+            intArrayOf(Color.rgb(0, 255, 255), Color.rgb(153, 255, 255)),   // Cyan: Dark + Light
+            intArrayOf(Color.rgb(255, 0, 255), Color.rgb(255, 153, 255)),   // Magenta: Dark + Light
+            intArrayOf(Color.rgb(255, 255, 0), Color.rgb(255, 255, 135))    // Yellow: Dark + Light
+        )
+        val colorsStartY = topY + gridH + postBlackGap
+        val totalContentH = colorsStartY + colorPairs.size * (toneH * 2f) + (colorPairs.size - 1) * colorGap + bottomPad
+        val bmpHeight = minOf(heightPx, kotlin.math.ceil(totalContentH).toInt().coerceAtLeast(96))
 
         val bmp = Bitmap.createBitmap(widthPx, bmpHeight, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.WHITE)
-            val paint = Paint().apply {
+
+            // 1. Staggered Black (PGBK) Excel-tab lattice grid
+            val linePaint = Paint().apply {
+                color = Color.BLACK
                 style = Paint.Style.FILL
                 isAntiAlias = false
             }
-            val rightX = (widthPx - marginX).coerceAtLeast(marginX + 16f)
-            bars.forEachIndexed { idx, col ->
-                paint.color = col
-                val y = topY + idx * (barH + gap)
-                canvas.drawRect(marginX, y, rightX, y + barH, paint)
+            // Horizontal grid lines across each row boundary
+            for (r in 0..gridRows) {
+                val y = topY + r * cellH
+                canvas.drawRect(startX, y, endX, y + stroke, linePaint)
+            }
+            // Staggered vertical tab dividers per row (shifted half a cell on odd rows)
+            for (r in 0 until gridRows) {
+                val rowTop = topY + r * cellH
+                val rowBottom = rowTop + cellH + stroke
+                val halfShift = if (r % 2 == 1) cellW * 0.5f else 0f
+                // Left/right outer boundaries
+                canvas.drawRect(startX, rowTop, startX + stroke, rowBottom, linePaint)
+                canvas.drawRect(endX - stroke, rowTop, endX, rowBottom, linePaint)
+                for (c in 1 until gridCols) {
+                    val x = startX + c * cellW - halfShift
+                    if (x > startX + stroke && x < endX - stroke) {
+                        canvas.drawRect(x, rowTop, x + stroke, rowBottom, linePaint)
+                    }
+                }
+                if (halfShift > 0f) {
+                    val lastX = startX + gridCols * cellW - halfShift
+                    if (lastX < endX - stroke) {
+                        canvas.drawRect(lastX, rowTop, lastX + stroke, rowBottom, linePaint)
+                    }
+                }
+            }
+
+            // 2. Stacked Dark + Light Cyan, Magenta, Yellow bands
+            val fillPaint = Paint().apply {
+                style = Paint.Style.FILL
+                isAntiAlias = false
+            }
+            colorPairs.forEachIndexed { idx, pair ->
+                val pairY = colorsStartY + idx * (toneH * 2f + colorGap)
+                fillPaint.color = pair[0]
+                canvas.drawRect(startX, pairY, endX, pairY + toneH, fillPaint)
+                fillPaint.color = pair[1]
+                canvas.drawRect(startX, pairY + toneH, endX, pairY + toneH * 2f, fillPaint)
             }
 
             writeBitmapAsSinglePwg(bmp, widthPx, heightPx, singleFile, combinedFile, options, dpi)

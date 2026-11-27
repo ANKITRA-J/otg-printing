@@ -4,13 +4,16 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -22,10 +25,15 @@ import androidx.lifecycle.lifecycleScope
 import com.canonbridge.g2770.bridge.CloudBridgeService
 import com.canonbridge.g2770.bridge.CloudPrintClient
 import com.canonbridge.g2770.bridge.LanDiscovery
+import com.canonbridge.g2770.engine.PageSelector
+import com.canonbridge.g2770.model.ColorMode
+import com.canonbridge.g2770.model.MediaType
 import com.canonbridge.g2770.model.PageOrder
 import com.canonbridge.g2770.model.PageSet
+import com.canonbridge.g2770.model.PaperSize
 import com.canonbridge.g2770.model.PrintJobHistoryItem
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
 import com.canonbridge.g2770.ui.BridgeSettingsUi
@@ -40,6 +48,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbPrinterManager
     private val prefs by lazy { getSharedPreferences("canon_bridge_prefs", MODE_PRIVATE) }
 
+    private var activeTab by mutableIntStateOf(0)
     private var selectedUri by mutableStateOf<Uri?>(null)
     private var selectedDoc by mutableStateOf<DocumentPrintPipeline.DocumentMetadata?>(null)
     private var previewBitmap by mutableStateOf<Bitmap?>(null)
@@ -48,6 +57,7 @@ class MainActivity : ComponentActivity() {
     private var printProgress by mutableStateOf(PrintProgressUi())
     private var statusMessage by mutableStateOf<String?>(null)
     private var showDuplexDialog by mutableStateOf(false)
+    private var duplexOddPageWarning by mutableStateOf(false)
     private var jobHistory by mutableStateOf<List<PrintJobHistoryItem>>(emptyList())
     private var bridgeSettings by mutableStateOf(BridgeSettingsUi())
     private var phoneIp by mutableStateOf<String?>(null)
@@ -55,35 +65,52 @@ class MainActivity : ComponentActivity() {
     private var lanDiscoveryNote by mutableStateOf<String?>(null)
 
     private var activeCancelFlag: AtomicBoolean? = null
+    private var pendingBridgeStart = false
 
     private val openDocLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            loadDocument(uri)
+            activeTab = 0
+            loadDocument(uri, resetPrintSelection = true)
         }
     }
 
-    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (pendingBridgeStart) {
+            pendingBridgeStart = false
+            CloudBridgeService.start(
+                this,
+                bridgeSettings.wsUrl,
+                bridgeSettings.deviceId,
+                bridgeSettings.deviceToken
+            )
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
+        )
         super.onCreate(savedInstanceState)
+
         usbManager = UsbPrinterManager(this)
         usbManager.startMonitoring()
         loadSavedSettings()
+
         phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
         if (bridgeSettings.httpBaseUrl.isBlank() && bridgeSettings.wsUrl.isBlank() && phoneIp != null) {
             triggerLanScan(userInitiated = false)
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        if (savedInstanceState != null) {
+            restoreUiState(savedInstanceState)
+        } else {
+            handleIncomingIntent(intent)
         }
 
-        handleIncomingIntent(intent)
         lifecycleScope.launch {
             if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
                 usbManager.probePrinter()
@@ -104,7 +131,10 @@ class MainActivity : ComponentActivity() {
                 options = printOptions,
                 printProgress = printProgress,
                 lastStatusMessage = statusMessage,
+                selectedTab = activeTab,
+                onSelectTab = { activeTab = it },
                 showDuplexStep2Dialog = showDuplexDialog,
+                duplexOddPageWarning = duplexOddPageWarning,
                 jobs = jobHistory,
                 logs = logs,
                 bridgeRunning = bridgeRunning,
@@ -127,10 +157,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 },
-                onSoftResetPrinter = {
+                onResetPrinterConnection = {
                     lifecycleScope.launch {
                         val ok = usbManager.sendSoftReset()
-                        statusMessage = if (ok) "Sent USB SOFT_RESET to printer" else "SOFT_RESET failed"
+                        statusMessage = if (ok) {
+                            "Printer connection refreshed"
+                        } else {
+                            "Could not reset printer connection"
+                        }
                     }
                 },
                 onPrintTestPage = { runTestPagePrint() },
@@ -144,38 +178,111 @@ class MainActivity : ComponentActivity() {
                     activeCancelFlag?.set(true)
                     lifecycleScope.launch { usbManager.sendSoftReset() }
                 },
-                onDismissDuplexDialog = { showDuplexDialog = false },
+                onDismissStatus = { statusMessage = null },
+                onDismissDuplexDialog = {
+                    showDuplexDialog = false
+                    printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
+                },
                 onConfirmEvenStep = {
                     showDuplexDialog = false
                     printOptions = printOptions.copy(
                         pageSet = PageSet.EVEN,
                         pageOrder = PageOrder.REVERSE
                     )
-                    statusMessage = "Switched to Back Sides (Even, Reverse) — tap Print Now when ready"
+                    startPrintJob()
                 },
-                onSaveBridgeSettings = { saveSettings(it) },
-                onToggleBridgeService = { enable ->
-                    if (enable) {
-                        CloudBridgeService.start(
-                            this,
-                            bridgeSettings.wsUrl,
-                            bridgeSettings.deviceId,
-                            bridgeSettings.deviceToken
-                        )
-                    } else {
-                        CloudBridgeService.stop(this)
-                    }
-                },
+                onSaveBridgeSettings = { saveSettings(it, showMessage = true) },
+                onToggleBridgeService = { enable -> toggleRelayService(enable) },
                 onScanForServer = { triggerLanScan(userInitiated = true) },
                 onOpenSystemPrintSettings = {
-                    startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
+                    }.onFailure {
+                        statusMessage = "Open Android Settings -> Printing -> Canon G2770 Print"
+                    }
                 }
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
+        usbManager.refreshSync()
+        if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
+            lifecycleScope.launch { usbManager.probePrinter() }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("active_tab", activeTab)
+        outState.putString("selected_uri", selectedUri?.toString())
+        outState.putInt("preview_page_index", previewPageIndex)
+        outState.putString("opt_paper", printOptions.paperSize.id)
+        outState.putString("opt_media", printOptions.mediaType.id)
+        outState.putString("opt_color", printOptions.colorMode.name)
+        outState.putInt("opt_copies", printOptions.copies)
+        outState.putString("opt_pageset", printOptions.pageSet.name)
+        outState.putString("opt_ranges", printOptions.pageRanges)
+        outState.putString("opt_order", printOptions.pageOrder.name)
+        outState.putBoolean("opt_fit", printOptions.fitToPage)
+        outState.putString("opt_transport", printOptions.transport.name)
+    }
+
+    private fun restoreUiState(state: Bundle) {
+        activeTab = state.getInt("active_tab", 0)
+        previewPageIndex = state.getInt("preview_page_index", 0)
+        printOptions = PrintOptions(
+            paperSize = state.getString("opt_paper")?.let { PaperSize.fromId(it) } ?: PaperSize.A4,
+            mediaType = state.getString("opt_media")?.let { MediaType.fromId(it) } ?: MediaType.PLAIN,
+            colorMode = runCatching {
+                ColorMode.valueOf(state.getString("opt_color").orEmpty())
+            }.getOrDefault(ColorMode.COLOR),
+            quality = QualityMode.HIGH_600,
+            copies = state.getInt("opt_copies", 1).coerceIn(1, 20),
+            pageSet = runCatching {
+                PageSet.valueOf(state.getString("opt_pageset").orEmpty())
+            }.getOrDefault(PageSet.ALL),
+            pageRanges = state.getString("opt_ranges").orEmpty(),
+            pageOrder = runCatching {
+                PageOrder.valueOf(state.getString("opt_order").orEmpty())
+            }.getOrDefault(PageOrder.NORMAL),
+            fitToPage = state.getBoolean("opt_fit", true),
+            transport = runCatching {
+                TransportPreference.valueOf(state.getString("opt_transport").orEmpty())
+            }.getOrDefault(TransportPreference.AUTO)
+        )
+        state.getString("selected_uri")?.let { rawUri ->
+            runCatching { Uri.parse(rawUri) }.getOrNull()?.let { restoredUri ->
+                loadDocument(restoredUri, resetPrintSelection = false)
+            }
+        }
+    }
+
+    private fun toggleRelayService(enable: Boolean) {
+        if (!enable) {
+            CloudBridgeService.stop(this)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBridgeStart = true
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            CloudBridgeService.start(
+                this,
+                bridgeSettings.wsUrl,
+                bridgeSettings.deviceId,
+                bridgeSettings.deviceToken
             )
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -190,15 +297,40 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_SEND -> {
-                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activeTab = 0
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
-                if (uri != null) loadDocument(uri)
+                val uri = streamUri ?: extractFirstClipUri(intent) ?: intent.data
+                if (uri != null) {
+                    loadDocument(uri, resetPrintSelection = true)
+                } else {
+                    statusMessage = "Share a PDF or image file to print"
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                activeTab = 0
+                val streamList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                val uri = streamList?.firstOrNull() ?: extractFirstClipUri(intent)
+                if (uri != null) {
+                    loadDocument(uri, resetPrintSelection = true)
+                    if ((streamList?.size ?: 0) > 1) {
+                        statusMessage = "Loaded first file (${streamList?.size} shared)"
+                    }
+                } else {
+                    statusMessage = "Share a PDF or image file to print"
+                }
             }
             Intent.ACTION_VIEW -> {
-                intent.data?.let { loadDocument(it) }
+                activeTab = 0
+                val uri = intent.data ?: extractFirstClipUri(intent)
+                uri?.let { loadDocument(it, resetPrintSelection = true) }
             }
             "android.hardware.usb.action.USB_DEVICE_ATTACHED" -> {
                 lifecycleScope.launch {
@@ -211,18 +343,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadDocument(uri: Uri) {
+    private fun extractFirstClipUri(intent: Intent): Uri? {
+        val clip = intent.clipData ?: return null
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { return it }
+        }
+        return null
+    }
+
+    private fun loadDocument(uri: Uri, resetPrintSelection: Boolean) {
         selectedUri = uri
-        previewPageIndex = 0
+        if (resetPrintSelection) {
+            previewPageIndex = 0
+            printOptions = printOptions.copy(
+                pageSet = PageSet.ALL,
+                pageOrder = PageOrder.NORMAL,
+                pageRanges = ""
+            )
+        }
         lifecycleScope.launch {
             runCatching {
                 val name = queryDisplayName(uri)
                 val meta = DocumentPrintPipeline.inspectDocument(this@MainActivity, uri, name)
                 selectedDoc = meta
-                statusMessage = "Loaded ${meta.displayName}"
+                previewPageIndex = previewPageIndex.coerceIn(0, (meta.pageCount - 1).coerceAtLeast(0))
+                if (resetPrintSelection) {
+                    statusMessage = null
+                }
                 refreshPreview()
             }.onFailure { err ->
-                statusMessage = "Failed to load file: ${err.message}"
+                selectedUri = null
+                selectedDoc = null
+                val old = previewBitmap
+                previewBitmap = null
+                old?.recycle()
+                statusMessage = "Failed to open file: ${err.message}"
             }
         }
     }
@@ -244,32 +399,37 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runTestPagePrint() {
+        if (printProgress.active) return
         val cancelFlag = AtomicBoolean(false)
         activeCancelFlag = cancelFlag
+        val testOptions = printOptions.copy(colorMode = ColorMode.COLOR, copies = 1)
         lifecycleScope.launch {
-            printProgress = PrintProgressUi(true, 0.1f, "Probing Canon G2770 USB interfaces...")
-            val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
-                usbManager.probePrinter()
-            } else {
-                usbManager.snapshot.value
-            }
-            val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
-            printProgress = PrintProgressUi(true, 0.25f, "Generating test print...")
-            val encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, printOptions, effectiveDpi)
+            var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
             try {
+                printProgress = PrintProgressUi(true, 0.1f, "Checking printer...")
+                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
+                    usbManager.probePrinter()
+                } else {
+                    usbManager.snapshot.value
+                }
+                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, testOptions)
+                printProgress = PrintProgressUi(true, 0.3f, "Preparing test page...")
+                encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, testOptions, effectiveDpi)
                 val res = usbManager.printPwgJobFile(
-                    jobTitle = "G2770 Test Page",
+                    jobTitle = "G2770 Nozzle Check",
                     pwgFile = encoded.combinedPwgFile,
                     pageFiles = encoded.perPagePwgFiles,
-                    options = printOptions,
+                    options = testOptions,
                     cancelFlag = cancelFlag
                 ) { sent, total, lbl ->
-                    val frac = if (total > 0) sent.toFloat() / total else 0.5f
+                    val frac = if (total > 0) 0.3f + 0.7f * (sent.toFloat() / total) else 0.5f
                     printProgress = PrintProgressUi(true, frac, lbl)
                 }
-                recordHistory("Test Page", printOptions, encoded.combinedPwgFile.length(), res)
+                recordHistory("Nozzle Check Test Page", testOptions, encoded.combinedPwgFile.length(), res)
+            } catch (t: Throwable) {
+                recordHistory("Nozzle Check Test Page", testOptions, 0L, Result.failure(t))
             } finally {
-                encoded.cleanup()
+                encoded?.cleanup()
                 printProgress = PrintProgressUi(false)
                 activeCancelFlag = null
             }
@@ -277,6 +437,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startPrintJob() {
+        if (printProgress.active) return
         val uri = selectedUri ?: return
         val doc = selectedDoc ?: return
         val cancelFlag = AtomicBoolean(false)
@@ -284,23 +445,28 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             if (printOptions.transport == TransportPreference.CLOUD_BRIDGE) {
-                printProgress = PrintProgressUi(true, 0.35f, "Uploading to Bridge Server...")
-                val res = CloudPrintClient.submitToServer(
-                    context = this@MainActivity,
-                    baseUrl = bridgeSettings.httpBaseUrl,
-                    username = bridgeSettings.httpUsername,
-                    password = bridgeSettings.httpPassword,
-                    fileUri = uri,
-                    fileName = doc.displayName,
-                    options = printOptions
-                )
-                recordHistory(doc.displayName, printOptions, doc.fileSizeBytes.coerceAtLeast(0L), res)
-                printProgress = PrintProgressUi(false)
-                activeCancelFlag = null
+                try {
+                    printProgress = PrintProgressUi(true, 0.35f, "Uploading to remote printer...")
+                    val res = CloudPrintClient.submitToServer(
+                        context = this@MainActivity,
+                        baseUrl = bridgeSettings.httpBaseUrl,
+                        username = bridgeSettings.httpUsername,
+                        password = bridgeSettings.httpPassword,
+                        fileUri = uri,
+                        fileName = doc.displayName,
+                        options = printOptions
+                    )
+                    recordHistory(doc.displayName, printOptions, doc.fileSizeBytes.coerceAtLeast(0L), res)
+                } catch (t: Throwable) {
+                    recordHistory(doc.displayName, printOptions, 0L, Result.failure(t))
+                } finally {
+                    printProgress = PrintProgressUi(false)
+                    activeCancelFlag = null
+                }
                 return@launch
             }
 
-            printProgress = PrintProgressUi(true, 0.05f, "Checking printer & preparing pages...")
+            printProgress = PrintProgressUi(true, 0.05f, "Preparing document...")
             var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
             try {
                 val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
@@ -331,8 +497,21 @@ class MainActivity : ComponentActivity() {
                     printProgress = PrintProgressUi(true, frac, lbl)
                 }
                 recordHistory(doc.displayName, printOptions, encoded.combinedPwgFile.length(), res)
-                if (res.isSuccess && doc.isPdf && doc.pageCount > 1 && printOptions.pageSet == PageSet.ODD) {
-                    showDuplexDialog = true
+                if (res.isSuccess && doc.isPdf && printOptions.pageSet == PageSet.ODD) {
+                    val oddPages = runCatching {
+                        PageSelector.selectZeroBasedPages(doc.pageCount, printOptions.pageRanges, PageSet.ODD, PageOrder.NORMAL)
+                    }.getOrDefault(emptyList())
+                    val evenPages = runCatching {
+                        PageSelector.selectZeroBasedPages(doc.pageCount, printOptions.pageRanges, PageSet.EVEN, PageOrder.REVERSE)
+                    }.getOrDefault(emptyList())
+                    if (evenPages.isNotEmpty()) {
+                        duplexOddPageWarning = oddPages.size > evenPages.size
+                        showDuplexDialog = true
+                    } else {
+                        printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
+                    }
+                } else if (res.isSuccess && printOptions.pageSet == PageSet.EVEN) {
+                    printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
                 }
             } catch (t: Throwable) {
                 recordHistory(doc.displayName, printOptions, 0L, Result.failure(t))
@@ -346,13 +525,13 @@ class MainActivity : ComponentActivity() {
 
     private fun recordHistory(title: String, opts: PrintOptions, bytes: Long, res: Result<String>) {
         val ok = res.isSuccess
-        val detail = res.getOrElse { it.message ?: "Failed" }
+        val detail = res.getOrElse { it.message ?: "Print failed" }
         statusMessage = if (ok) detail else "Error: $detail"
         val item = PrintJobHistoryItem(
             id = UUID.randomUUID().toString(),
             title = title,
             transportUsed = opts.transport.label,
-            summary = "${opts.paperSize.label} · ${opts.colorMode.label} · ${opts.pageSet.label} · x${opts.copies}",
+            summary = "${opts.paperSize.label} · ${opts.colorMode.label} · ${opts.pageSet.label} · ×${opts.copies}",
             bytesSent = bytes,
             status = if (ok) "done" else "error",
             detail = detail
@@ -379,25 +558,27 @@ class MainActivity : ComponentActivity() {
         phoneIp = netInfo.phoneIp
         if (netInfo.subnetPrefix == null) {
             if (userInitiated) {
-                lanDiscoveryNote = "Connect to Wi-Fi first to find a bridge server on your network."
+                lanDiscoveryNote = "Connect to Wi-Fi first to find a remote print server."
             }
             return
         }
         isScanningServer = true
-        lanDiscoveryNote = "Scanning ${netInfo.subnetPrefix}.x for Canon Bridge Server..."
+        lanDiscoveryNote = "Scanning ${netInfo.subnetPrefix}.x for remote print server..."
         lifecycleScope.launch {
             try {
                 val found = LanDiscovery.scanForBridgeServer()
                 if (found != null) {
-                    val updated = bridgeSettings.copy(
-                        wsUrl = found.wsUrl,
-                        httpBaseUrl = found.httpUrl
-                    )
-                    saveSettings(updated)
-                    lanDiscoveryNote = "Found Bridge Server at ${found.host}:8080"
+                    if (userInitiated || (bridgeSettings.httpBaseUrl.isBlank() && bridgeSettings.wsUrl.isBlank())) {
+                        val updated = bridgeSettings.copy(
+                            wsUrl = found.wsUrl,
+                            httpBaseUrl = found.httpUrl
+                        )
+                        saveSettings(updated, showMessage = false)
+                    }
+                    lanDiscoveryNote = "Found remote print server at ${found.host}:8080"
                 } else {
                     lanDiscoveryNote = if (userInitiated) {
-                        "No Bridge Server found on ${netInfo.subnetPrefix}.x:8080 (not needed for USB-C printing)."
+                        "No remote print server on ${netInfo.subnetPrefix}.x (not needed for USB-C cable printing)."
                     } else {
                         null
                     }
@@ -414,7 +595,7 @@ class MainActivity : ComponentActivity() {
         val rawHttp = if (hasCustomUrls) prefs.getString("http_url", "").orEmpty() else ""
         bridgeSettings = BridgeSettingsUi(
             wsUrl = rawWs,
-            deviceId = prefs.getString("device_id", "device1") ?: "device1",
+            deviceId = prefs.getString("device_id", "printer-1") ?: "printer-1",
             deviceToken = prefs.getString("device_token", "") ?: "",
             httpBaseUrl = rawHttp,
             httpUsername = prefs.getString("http_user", "admin") ?: "admin",
@@ -422,7 +603,7 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun saveSettings(newSettings: BridgeSettingsUi) {
+    private fun saveSettings(newSettings: BridgeSettingsUi, showMessage: Boolean) {
         bridgeSettings = newSettings
         prefs.edit()
             .putBoolean("user_configured_urls", true)
@@ -433,6 +614,8 @@ class MainActivity : ComponentActivity() {
             .putString("http_user", newSettings.httpUsername.trim())
             .putString("http_pass", newSettings.httpPassword)
             .apply()
-        statusMessage = "Saved Bridge & Cloud settings"
+        if (showMessage) {
+            statusMessage = "Remote print settings saved"
+        }
     }
 }

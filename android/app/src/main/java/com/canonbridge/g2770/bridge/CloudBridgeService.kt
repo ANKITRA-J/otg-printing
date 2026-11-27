@@ -51,7 +51,7 @@ class CloudBridgeService : Service() {
         private val _running = MutableStateFlow(false)
         val running: StateFlow<Boolean> = _running.asStateFlow()
 
-        private val _bridgeStatus = MutableStateFlow("Bridge stopped")
+        private val _bridgeStatus = MutableStateFlow("Relay off")
         val bridgeStatus: StateFlow<String> = _bridgeStatus.asStateFlow()
 
         fun start(context: Context, wsUrl: String, deviceId: String, token: String) {
@@ -87,7 +87,7 @@ class CloudBridgeService : Service() {
 
         bridgeLoopJob?.cancel()
         if (wsUrl.isBlank() || token.isBlank()) {
-            _bridgeStatus.value = "Missing WebSocket URL or device token"
+            _bridgeStatus.value = "Enter relay address and key"
             stopSelf()
             return START_NOT_STICKY
         }
@@ -203,7 +203,7 @@ class CloudBridgeService : Service() {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    _bridgeStatus.value = "Disconnected (${t.message ?: "network error"})"
+                    _bridgeStatus.value = "Reconnecting (${t.message ?: "network issue"})"
                     jobCanceled.set(true)
                     jobChunks.offer(ByteArray(0))
                     usbTask.get()?.cancel()
@@ -211,7 +211,7 @@ class CloudBridgeService : Service() {
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    _bridgeStatus.value = "Closed ($code $reason)"
+                    _bridgeStatus.value = "Disconnected ($code)"
                     jobCanceled.set(true)
                     jobChunks.offer(ByteArray(0))
                     usbTask.get()?.cancel()

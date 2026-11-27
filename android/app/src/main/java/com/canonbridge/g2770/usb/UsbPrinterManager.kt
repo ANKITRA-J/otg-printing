@@ -23,10 +23,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -39,6 +42,7 @@ class UsbPrinterManager(context: Context) {
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
     private val usbMutex = Mutex()
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _snapshot = MutableStateFlow(PrinterSnapshot())
     val snapshot: StateFlow<PrinterSnapshot> = _snapshot.asStateFlow()
@@ -48,6 +52,8 @@ class UsbPrinterManager(context: Context) {
 
     private var activeDevice: UsbDevice? = null
     private var receiverRegistered = false
+    @Volatile
+    private var lastPermissionDenied = false
 
     companion object {
         const val CANON_VID = 0x04A9
@@ -71,25 +77,39 @@ class UsbPrinterManager(context: Context) {
         val errorReason: String? = null
     )
 
-    private val usbReceiver = object : BroadcastReceiver() {
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ACTION_USB_PERMISSION) return
+            val dev = usbDeviceExtra(intent)
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            log("USB permission ${if (granted) "granted" else "denied"} for ${dev?.productName ?: "device"}")
+            lastPermissionDenied = !granted
+            refreshSync()
+            if (granted) {
+                managerScope.launch { probePrinter() }
+            }
+        }
+    }
+
+    private val usbHardwareReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_USB_PERMISSION -> {
-                    val dev = usbDeviceExtra(intent)
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("USB permission ${if (granted) "granted" else "denied"} for ${dev?.productName ?: "device"}")
-                    refreshSync()
-                }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     val dev = usbDeviceExtra(intent)
                     log("USB attached: ${dev?.productName ?: ""} (${vidPid(dev)})")
+                    lastPermissionDenied = false
                     refreshSync()
+                    val candidate = findCandidatePrinter()
+                    if (candidate != null && usbManager.hasPermission(candidate)) {
+                        managerScope.launch { probePrinter() }
+                    }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = usbDeviceExtra(intent)
                     log("USB detached: ${dev?.productName ?: ""}")
                     if (dev == null || dev.deviceName == activeDevice?.deviceName) {
                         activeDevice = null
+                        lastPermissionDenied = false
                     }
                     refreshSync()
                 }
@@ -108,16 +128,21 @@ class UsbPrinterManager(context: Context) {
 
     fun startMonitoring() {
         if (!receiverRegistered) {
-            val filter = IntentFilter().apply {
-                addAction(ACTION_USB_PERMISSION)
+            ContextCompat.registerReceiver(
+                appContext,
+                usbPermissionReceiver,
+                IntentFilter(ACTION_USB_PERMISSION),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            val hardwareFilter = IntentFilter().apply {
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
             ContextCompat.registerReceiver(
                 appContext,
-                usbReceiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                usbHardwareReceiver,
+                hardwareFilter,
+                ContextCompat.RECEIVER_EXPORTED
             )
             receiverRegistered = true
         }
@@ -127,7 +152,11 @@ class UsbPrinterManager(context: Context) {
     fun stopMonitoring() {
         if (receiverRegistered) {
             try {
-                appContext.unregisterReceiver(usbReceiver)
+                appContext.unregisterReceiver(usbPermissionReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            try {
+                appContext.unregisterReceiver(usbHardwareReceiver)
             } catch (_: IllegalArgumentException) {
             }
             receiverRegistered = false
@@ -233,8 +262,18 @@ class UsbPrinterManager(context: Context) {
     }
 
     fun requestPermissionIfNeeded(): Boolean {
-        val dev = findCandidatePrinter() ?: return false
-        if (usbManager.hasPermission(dev)) return true
+        val dev = findCandidatePrinter()
+        if (dev == null) {
+            refreshSync()
+            return false
+        }
+        if (usbManager.hasPermission(dev)) {
+            lastPermissionDenied = false
+            refreshSync()
+            managerScope.launch { probePrinter() }
+            return true
+        }
+        lastPermissionDenied = false
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
         } else {
@@ -253,13 +292,15 @@ class UsbPrinterManager(context: Context) {
         val dev = findCandidatePrinter()
         activeDevice = dev
         if (dev == null) {
+            lastPermissionDenied = false
             _snapshot.value = PrinterSnapshot(
                 usbAttached = false,
-                activeDetail = "Plug Canon G2770 into your phone via USB-C OTG"
+                activeDetail = "Plug Canon G2770 into your phone with USB-C"
             )
             return
         }
         val permitted = usbManager.hasPermission(dev)
+        if (permitted) lastPermissionDenied = false
         val vp = vidPid(dev)
         val samePermitted = permitted && _snapshot.value.vidPid == vp
         val hasIpp = findEndpointPair(dev, USB_PROTO_IPP_USB) != null
@@ -267,17 +308,19 @@ class UsbPrinterManager(context: Context) {
         _snapshot.value = _snapshot.value.copy(
             usbAttached = true,
             permissionGranted = permitted,
+            permissionDenied = !permitted && lastPermissionDenied,
             probed = samePermitted && _snapshot.value.probed,
             ippVerified = samePermitted && _snapshot.value.ippVerified,
-            deviceName = dev.productName ?: "Canon Printer",
+            deviceName = dev.productName ?: "Canon G2770",
             vidPid = vp,
             supportsIppUsb = hasIpp,
             supportsCanonIvec = hasIvec,
             printerState = if (permitted) _snapshot.value.printerState else "permission_required",
             activeDetail = when {
-                !permitted -> "Tap Allow USB to connect $vp"
+                !permitted && lastPermissionDenied -> "USB access declined — tap Allow USB again"
+                !permitted -> "Tap Allow USB to connect printer"
                 samePermitted && _snapshot.value.probed -> _snapshot.value.activeDetail
-                else -> "Connected (${if (hasIpp) "IPP-USB + " else ""}${if (hasIvec) "Canon IVEC" else "USB"})"
+                else -> "Connected over USB-C"
             }
         )
     }
@@ -489,7 +532,7 @@ class UsbPrinterManager(context: Context) {
         var activeJobId: Int? = null
         try {
             if (checkAttrsFirst) {
-                onProgress(0, pwgFile.length(), "Verifying IPP-over-USB...")
+                onProgress(0, pwgFile.length(), "Checking printer...")
                 val probe = sendIppHttpRequest(
                     conn, ep, IppProtocol.encodeGetPrinterAttributesRequest(), null, cancelFlag, 2500
                 )
@@ -509,19 +552,19 @@ class UsbPrinterManager(context: Context) {
 
             val ippHeader = IppProtocol.encodePrintJobHeader(jobTitle, options, "image/pwg-raster")
             val totalSize = pwgFile.length()
-            onProgress(0, totalSize, "Sending IPP job over USB...")
+            onProgress(0, totalSize, "Sending to printer...")
             val httpRes = sendIppHttpRequest(conn, ep, ippHeader, pwgFile, cancelFlag, 60000) { sent ->
-                onProgress(sent, totalSize, "Streaming via IPP-USB...")
+                onProgress(sent, totalSize, "Sending to printer...")
             }
             if (cancelFlag.get()) {
                 if (activeJobId != null) {
                     sendIppHttpRequest(conn, ep, IppProtocol.encodeCancelJobRequest(activeJobId), null, null, 3000)
                 }
                 softResetInterface(conn, ep.iface.id)
-                return Result.failure(IllegalStateException("Job canceled"))
+                return Result.failure(IllegalStateException("Print canceled"))
             }
             if (httpRes.body == null) {
-                val reason = httpRes.errorReason ?: "No HTTP/IPP response (${httpRes.statusLine})"
+                val reason = httpRes.errorReason ?: "No response from printer (${httpRes.statusLine})"
                 return Result.failure(IllegalStateException(reason))
             }
             if (httpRes.httpStatus !in 200..299) {
@@ -530,11 +573,11 @@ class UsbPrinterManager(context: Context) {
             val parsed = IppProtocol.parseResponse(httpRes.body)
             activeJobId = parsed.intList("job-id").firstOrNull()
             if (!parsed.isOk) {
-                val msg = parsed.firstString("status-message").ifBlank { "IPP status 0x${parsed.statusCode.toString(16)}" }
+                val msg = parsed.firstString("status-message").ifBlank { "Printer rejected job (0x${parsed.statusCode.toString(16)})" }
                 return Result.failure(IllegalStateException(msg))
             }
             log("IPP Print-Job accepted (job-id=${activeJobId ?: "?"}), $totalSize bytes")
-            return Result.success("Printed via IPP-over-USB (${totalSize / 1024} KB)")
+            return Result.success("Printed successfully (${totalSize / 1024} KB)")
         } finally {
             conn.releaseInterface(ep.iface)
         }
@@ -588,7 +631,7 @@ class UsbPrinterManager(context: Context) {
                         while (true) {
                             if (cancelFlag.get()) {
                                 softResetInterface(conn, ep.iface.id)
-                                return Result.failure(IllegalStateException("Job canceled"))
+                                return Result.failure(IllegalStateException("Print canceled"))
                             }
                             val n = fis.read(buf)
                             if (n <= 0) break
@@ -599,7 +642,12 @@ class UsbPrinterManager(context: Context) {
                                 sincePoll = 0L
                                 drainBulkInStatus(conn, ep.bulkIn, 15)
                             }
-                            onProgress(sentBytes / copies, totalBytes, "Canon IVEC · Copy $copy/$copies · Page ${idx + 1}/${pageFiles.size}")
+                            val label = if (copies > 1) {
+                                "Printing copy $copy of $copies · Page ${idx + 1} of ${pageFiles.size}"
+                            } else {
+                                "Printing page ${idx + 1} of ${pageFiles.size}..."
+                            }
+                            onProgress(sentBytes / copies, totalBytes, label)
                         }
                     }
                     drainBulkInStatus(conn, ep.bulkIn, 150)
@@ -609,7 +657,7 @@ class UsbPrinterManager(context: Context) {
                 drainBulkInStatus(conn, ep.bulkIn, 300)
             }
             log("Canon IVEC job completed ($sentBytes bytes)")
-            return Result.success("Printed via Canon IVEC USB (${sentBytes / 1024} KB)")
+            return Result.success("Printed successfully (${sentBytes / 1024} KB)")
         } finally {
             conn.releaseInterface(ep.iface)
         }

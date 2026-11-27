@@ -1,5 +1,7 @@
 package com.canonbridge.g2770.service
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
@@ -10,11 +12,13 @@ import android.print.PrinterInfo
 import android.printservice.PrintJob
 import android.printservice.PrintService
 import android.printservice.PrinterDiscoverySession
+import com.canonbridge.g2770.MainActivity
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.PageOrder
 import com.canonbridge.g2770.model.PageSet
 import com.canonbridge.g2770.model.PaperSize
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrinterSnapshot
 import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.render.DocumentPrintPipeline
 import com.canonbridge.g2770.usb.UsbPrinterManager
@@ -25,8 +29,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -52,14 +58,21 @@ class CanonPrintService : PrintService() {
 
     override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession {
         return object : PrinterDiscoverySession() {
-            override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
-                usbManager.refreshSync()
-                val snap = usbManager.snapshot.value
-                val pid = generatePrinterId("canon-g2770-usb")
+            private var observerJob: Job? = null
+            private val pid: PrinterId by lazy { generatePrinterId("canon-g2770-usb") }
+
+            private fun buildPrinterInfo(snap: PrinterSnapshot): PrinterInfo {
                 val status = when {
-                    snap.usbAttached && snap.permissionGranted -> PrinterInfo.STATUS_IDLE
-                    snap.usbAttached -> PrinterInfo.STATUS_UNAVAILABLE
+                    snap.usbAttached && snap.permissionGranted && !snap.portError -> PrinterInfo.STATUS_IDLE
+                    snap.usbAttached && snap.permissionGranted -> PrinterInfo.STATUS_UNAVAILABLE
                     else -> PrinterInfo.STATUS_UNAVAILABLE
+                }
+                val description = when {
+                    !snap.usbAttached -> "Connect Canon G2770 with USB-C cable"
+                    !snap.permissionGranted -> "Tap to allow USB access in Canon G2770 Print"
+                    snap.paperEmpty -> "Load paper in rear tray"
+                    snap.portError -> "Check printer cable or cover"
+                    else -> "Ready to print"
                 }
                 val caps = PrinterCapabilitiesInfo.Builder(pid)
                     .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
@@ -76,25 +89,74 @@ class CanonPrintService : PrintService() {
                     .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
                     .build()
 
-                val info = PrinterInfo.Builder(
+                val builder = PrinterInfo.Builder(
                     pid,
                     snap.deviceName.ifBlank { "Canon PIXMA G2770 (USB-C)" },
                     status
                 )
-                    .setDescription(snap.activeDetail)
+                    .setDescription(description)
                     .setCapabilities(caps)
-                    .build()
 
-                addPrinters(listOf(info))
+                if (!snap.usbAttached || !snap.permissionGranted) {
+                    val launchIntent = Intent(this@CanonPrintService, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    val pi = PendingIntent.getActivity(
+                        this@CanonPrintService,
+                        1001,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    builder.setInfoIntent(pi)
+                }
+
+                return builder.build()
             }
 
-            override fun onStopPrinterDiscovery() {}
-            override fun onValidatePrinters(printerIds: List<PrinterId>) {}
+            override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
+                usbManager.refreshSync()
+                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value)))
+                observerJob?.cancel()
+                observerJob = serviceScope.launch(Dispatchers.Main) {
+                    usbManager.snapshot.collectLatest { snap ->
+                        addPrinters(listOf(buildPrinterInfo(snap)))
+                    }
+                }
+                if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
+                    serviceScope.launch {
+                        val updated = usbManager.probePrinter()
+                        serviceScope.launch(Dispatchers.Main) {
+                            addPrinters(listOf(buildPrinterInfo(updated)))
+                        }
+                    }
+                }
+            }
+
+            override fun onStopPrinterDiscovery() {
+                observerJob?.cancel()
+                observerJob = null
+            }
+
+            override fun onValidatePrinters(printerIds: List<PrinterId>) {
+                usbManager.refreshSync()
+                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value)))
+            }
+
             override fun onStartPrinterStateTracking(printerId: PrinterId) {
-                serviceScope.launch { usbManager.probePrinter() }
+                serviceScope.launch {
+                    val updated = usbManager.probePrinter()
+                    serviceScope.launch(Dispatchers.Main) {
+                        addPrinters(listOf(buildPrinterInfo(updated)))
+                    }
+                }
             }
+
             override fun onStopPrinterStateTracking(printerId: PrinterId) {}
-            override fun onDestroy() {}
+
+            override fun onDestroy() {
+                observerJob?.cancel()
+                observerJob = null
+            }
         }
     }
 
