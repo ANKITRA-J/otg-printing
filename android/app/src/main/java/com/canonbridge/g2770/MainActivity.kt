@@ -235,8 +235,15 @@ class MainActivity : ComponentActivity() {
         val cancelFlag = AtomicBoolean(false)
         activeCancelFlag = cancelFlag
         lifecycleScope.launch {
-            printProgress = PrintProgressUi(true, 0.2f, "Generating Canon G2770 test page...")
-            val encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, printOptions)
+            printProgress = PrintProgressUi(true, 0.1f, "Probing Canon G2770 USB interfaces...")
+            val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
+                usbManager.probePrinter()
+            } else {
+                usbManager.snapshot.value
+            }
+            val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
+            printProgress = PrintProgressUi(true, 0.25f, "Generating Canon G2770 test page (${effectiveDpi} DPI)...")
+            val encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, printOptions, effectiveDpi)
             try {
                 val res = usbManager.printPwgJobFile(
                     jobTitle = "G2770 Test Page",
@@ -281,15 +288,22 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
 
-            printProgress = PrintProgressUi(true, 0.05f, "Preparing print pages...")
+            printProgress = PrintProgressUi(true, 0.05f, "Checking printer & preparing pages...")
             var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
             try {
+                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
+                    usbManager.probePrinter()
+                } else {
+                    usbManager.snapshot.value
+                }
+                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
                 encoded = DocumentPrintPipeline.encodeDocumentToPwg(
                     context = this@MainActivity,
                     uri = uri,
                     isPdf = doc.isPdf,
                     options = printOptions,
-                    cancelFlag = cancelFlag
+                    cancelFlag = cancelFlag,
+                    dpiOverride = effectiveDpi
                 ) { status ->
                     printProgress = PrintProgressUi(true, 0.3f, status)
                 }

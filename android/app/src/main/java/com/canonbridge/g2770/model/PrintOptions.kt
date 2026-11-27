@@ -72,7 +72,7 @@ enum class PageOrder(val label: String) {
 }
 
 enum class TransportPreference(val label: String) {
-    AUTO("Auto (IPP-USB -> Canon IVEC)"),
+    AUTO("Auto (IPP-USB / Canon IVEC)"),
     IPP_USB("Force IPP-over-USB"),
     CANON_IVEC("Force Canon IVEC"),
     CLOUD_BRIDGE("Send via Cloud / Docker Server")
@@ -94,11 +94,13 @@ data class PrintOptions(
 data class PrinterSnapshot(
     val usbAttached: Boolean = false,
     val permissionGranted: Boolean = false,
+    val probed: Boolean = false,
     val deviceName: String = "",
     val vidPid: String = "",
     val serialNumber: String = "",
     val ieee1284Id: String = "",
     val supportsIppUsb: Boolean = false,
+    val ippVerified: Boolean = false,
     val supportsCanonIvec: Boolean = false,
     val printerState: String = "disconnected",
     val stateReasons: String = "",

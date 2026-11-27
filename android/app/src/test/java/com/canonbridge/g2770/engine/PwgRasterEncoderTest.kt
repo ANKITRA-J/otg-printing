@@ -38,6 +38,7 @@ class PwgRasterEncoderTest {
         assertEquals(7200, bb.getInt(392))
         assertEquals(19, bb.getInt(400))
         assertEquals(3, bb.getInt(420))
+        assertEquals("auto", String(hdr, 1668, 4))
         assertEquals("A4", String(hdr, 1732, 2))
     }
 

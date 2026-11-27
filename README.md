@@ -24,7 +24,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK (generated locally under `releases/` or uploaded to GitHub Releases): `releases/CanonG2770Print-v1.0.0.apk` (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK (generated locally under `releases/` or uploaded to GitHub Releases): `releases/CanonG2770Print-v1.0.1.apk` (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
   cd android
@@ -32,7 +32,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
   ```
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.0.apk
+  adb install -r releases/CanonG2770Print-v1.0.1.apk
   ```
 
 ---

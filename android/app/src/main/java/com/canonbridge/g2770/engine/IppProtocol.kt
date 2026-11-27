@@ -85,15 +85,32 @@ object IppProtocol {
         return out.toByteArray()
     }
 
-    fun encodePrintJobHeader(
+    fun encodeValidateJobRequest(
         jobName: String,
         options: PrintOptions,
         documentFormat: String = "image/pwg-raster",
         printerUri: String = "ipp://localhost/ipp/print",
         requestId: Int = 2
+    ): ByteArray = encodeJobOperation(OP_VALIDATE_JOB, jobName, options, documentFormat, printerUri, requestId)
+
+    fun encodePrintJobHeader(
+        jobName: String,
+        options: PrintOptions,
+        documentFormat: String = "image/pwg-raster",
+        printerUri: String = "ipp://localhost/ipp/print",
+        requestId: Int = 3
+    ): ByteArray = encodeJobOperation(OP_PRINT_JOB, jobName, options, documentFormat, printerUri, requestId)
+
+    private fun encodeJobOperation(
+        opCode: Short,
+        jobName: String,
+        options: PrintOptions,
+        documentFormat: String,
+        printerUri: String,
+        requestId: Int
     ): ByteArray {
         val out = ByteArrayOutputStream(512)
-        writeHeader(out, OP_PRINT_JOB, requestId)
+        writeHeader(out, opCode, requestId)
         out.write(TAG_OPERATION_ATTRS.toInt())
         writeAttr(out, TAG_CHARSET, "attributes-charset", "utf-8")
         writeAttr(out, TAG_NATURAL_LANG, "attributes-natural-language", "en")

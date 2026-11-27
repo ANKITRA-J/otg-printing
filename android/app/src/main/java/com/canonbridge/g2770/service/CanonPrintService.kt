@@ -142,12 +142,19 @@ class CanonPrintService : PrintService() {
                 }
                 docFd.close()
 
+                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
+                    usbManager.probePrinter()
+                } else {
+                    usbManager.snapshot.value
+                }
+                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, opts)
                 val encoded = DocumentPrintPipeline.encodeDocumentToPwg(
                     context = applicationContext,
                     uri = Uri.fromFile(tempPdf),
                     isPdf = true,
                     options = opts,
-                    cancelFlag = cancelFlag
+                    cancelFlag = cancelFlag,
+                    dpiOverride = effectiveDpi
                 ) {}
 
                 try {

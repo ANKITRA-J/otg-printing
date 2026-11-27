@@ -64,6 +64,13 @@ class UsbPrinterManager(context: Context) {
         val bulkIn: UsbEndpoint?
     )
 
+    private data class HttpIppResult(
+        val httpStatus: Int,
+        val statusLine: String,
+        val body: ByteArray?,
+        val errorReason: String? = null
+    )
+
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -143,7 +150,8 @@ class UsbPrinterManager(context: Context) {
         return false
     }
 
-    private fun findEndpointPair(dev: UsbDevice, preferredProto: Int): EndpointPair? {
+    private fun findAllEndpointPairs(dev: UsbDevice, preferredProto: Int): List<EndpointPair> {
+        val result = mutableListOf<EndpointPair>()
         for (i in 0 until dev.interfaceCount) {
             val iface = dev.getInterface(i)
             if (iface.interfaceClass != UsbConstants.USB_CLASS_PRINTER) continue
@@ -158,10 +166,48 @@ class UsbPrinterManager(context: Context) {
                 }
             }
             if (epOut != null) {
-                return EndpointPair(iface, epOut, epIn)
+                result.add(EndpointPair(iface, epOut, epIn))
             }
         }
-        return null
+        return result
+    }
+
+    private fun findEndpointPair(dev: UsbDevice, preferredProto: Int): EndpointPair? =
+        findAllEndpointPairs(dev, preferredProto).firstOrNull()
+
+    private fun describeUsbInterfaces(dev: UsbDevice): String {
+        val parts = mutableListOf<String>()
+        for (i in 0 until dev.interfaceCount) {
+            val iface = dev.getInterface(i)
+            var outAddr = "-"
+            var inAddr = "-"
+            for (e in 0 until iface.endpointCount) {
+                val ep = iface.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                    val addr = "0x${ep.address.toString(16)}"
+                    if (ep.direction == UsbConstants.USB_DIR_OUT && outAddr == "-") outAddr = addr
+                    if (ep.direction == UsbConstants.USB_DIR_IN && inAddr == "-") inAddr = addr
+                }
+            }
+            parts.add("if${iface.id}.a${iface.alternateSetting}(${iface.interfaceClass}/${iface.interfaceSubclass}/${iface.interfaceProtocol} out=$outAddr in=$inAddr)")
+        }
+        return parts.joinToString("; ")
+    }
+
+    private fun claimAndSelectInterface(
+        conn: UsbDeviceConnection,
+        iface: UsbInterface,
+        label: String
+    ): Boolean {
+        if (!conn.claimInterface(iface, true)) {
+            log("USB claimInterface failed ($label if=${iface.id} alt=${iface.alternateSetting})")
+            return false
+        }
+        val switched = conn.setInterface(iface)
+        if (!switched && iface.alternateSetting != 0) {
+            log("USB setInterface failed ($label if=${iface.id} alt=${iface.alternateSetting})")
+        }
+        return true
     }
 
     private fun findAnyBidirOrOutPrinterInterface(dev: UsbDevice): EndpointPair? {
@@ -214,20 +260,24 @@ class UsbPrinterManager(context: Context) {
             return
         }
         val permitted = usbManager.hasPermission(dev)
+        val vp = vidPid(dev)
+        val samePermitted = permitted && _snapshot.value.vidPid == vp
         val hasIpp = findEndpointPair(dev, USB_PROTO_IPP_USB) != null
         val hasIvec = findEndpointPair(dev, USB_PROTO_BIDIR) != null
         _snapshot.value = _snapshot.value.copy(
             usbAttached = true,
             permissionGranted = permitted,
+            probed = samePermitted && _snapshot.value.probed,
+            ippVerified = samePermitted && _snapshot.value.ippVerified,
             deviceName = dev.productName ?: "Canon Printer",
-            vidPid = vidPid(dev),
+            vidPid = vp,
             supportsIppUsb = hasIpp,
             supportsCanonIvec = hasIvec,
             printerState = if (permitted) _snapshot.value.printerState else "permission_required",
-            activeDetail = if (!permitted) {
-                "Tap Grant USB Permission to connect ${vidPid(dev)}"
-            } else {
-                "Connected (${if (hasIpp) "IPP-USB + " else ""}${if (hasIvec) "Canon IVEC" else "USB"})"
+            activeDetail = when {
+                !permitted -> "Tap Allow USB to connect $vp"
+                samePermitted && _snapshot.value.probed -> _snapshot.value.activeDetail
+                else -> "Connected (${if (hasIpp) "IPP-USB + " else ""}${if (hasIvec) "Canon IVEC" else "USB"})"
             }
         )
     }
@@ -238,7 +288,8 @@ class UsbPrinterManager(context: Context) {
             val dev = findCandidatePrinter() ?: return@withContext _snapshot.value
             if (!usbManager.hasPermission(dev)) return@withContext _snapshot.value
 
-            val ippEp = findEndpointPair(dev, USB_PROTO_IPP_USB)
+            log("USB descriptors ${vidPid(dev)}: ${describeUsbInterfaces(dev)}")
+            val ippEps = findAllEndpointPairs(dev, USB_PROTO_IPP_USB)
             val ivecEp = findAnyBidirOrOutPrinterInterface(dev)
             val conn = usbManager.openDevice(dev)
                 ?: run {
@@ -247,13 +298,14 @@ class UsbPrinterManager(context: Context) {
                 }
 
             try {
-                val primaryIface = (ivecEp ?: ippEp)?.iface
+                val primaryIface = (ivecEp ?: ippEps.firstOrNull())?.iface
                 var ieee1284 = ""
                 var portStatus = -1
-                if (primaryIface != null && conn.claimInterface(primaryIface, true)) {
+                if (primaryIface != null && claimAndSelectInterface(conn, primaryIface, "probe")) {
                     try {
                         ieee1284 = queryDeviceId(conn, primaryIface.id)
                         portStatus = queryPortStatus(conn, primaryIface.id)
+                        if (ieee1284.isNotBlank()) log("IEEE-1284 ID: $ieee1284")
                     } finally {
                         conn.releaseInterface(primaryIface)
                     }
@@ -266,14 +318,17 @@ class UsbPrinterManager(context: Context) {
                 var formats = emptyList<String>()
                 var resolutions = emptyList<Int>()
                 var modelName = dev.productName ?: "Canon G2070 series"
+                var ippVerified = false
 
-                if (ippEp != null && conn.claimInterface(ippEp.iface, true)) {
+                for (ippEp in ippEps) {
+                    if (!claimAndSelectInterface(conn, ippEp.iface, "IPP probe")) continue
                     try {
                         val reqBytes = IppProtocol.encodeGetPrinterAttributesRequest()
-                        val rawResp = sendIppHttpRequest(conn, ippEp, reqBytes, null, null, 4000)
-                        if (rawResp != null) {
-                            val ipp = IppProtocol.parseResponse(rawResp)
+                        val httpRes = sendIppHttpRequest(conn, ippEp, reqBytes, null, null, 2500)
+                        if (httpRes.body != null && httpRes.httpStatus in 200..299) {
+                            val ipp = IppProtocol.parseResponse(httpRes.body)
                             if (ipp.isOk) {
+                                ippVerified = true
                                 val stCode = ipp.intList("printer-state").firstOrNull()
                                 state = when (stCode) {
                                     3 -> "idle"
@@ -289,34 +344,46 @@ class UsbPrinterManager(context: Context) {
                                 resolutions = ipp.intList("pwg-raster-document-resolution-supported")
                                 val makeModel = ipp.firstString("printer-make-and-model")
                                 if (makeModel.isNotBlank()) modelName = makeModel
-                                log("IPP probe OK: $modelName formats=$formats res=$resolutions reasons=$reasons")
+                                log("IPP probe OK (if=${ippEp.iface.id} alt=${ippEp.iface.alternateSetting}): $modelName formats=$formats res=$resolutions")
+                                break
                             } else {
-                                log("IPP probe status=0x${ipp.statusCode.toString(16)}")
+                                log("IPP probe if=${ippEp.iface.id} alt=${ippEp.iface.alternateSetting} status=0x${ipp.statusCode.toString(16)}")
                             }
+                        } else {
+                            log("IPP probe if=${ippEp.iface.id} alt=${ippEp.iface.alternateSetting}: ${httpRes.errorReason ?: "HTTP ${httpRes.httpStatus}"}")
                         }
                     } catch (e: Exception) {
-                        log("IPP probe failed: ${e.message}")
+                        log("IPP probe if=${ippEp.iface.id} alt=${ippEp.iface.alternateSetting} failed: ${e.message}")
                     } finally {
                         conn.releaseInterface(ippEp.iface)
                     }
+                }
+
+                // Restore Alt 0 (Canon IVEC) so printer does not remain parked on an alternate setting
+                if (ivecEp != null && claimAndSelectInterface(conn, ivecEp.iface, "restore Alt0")) {
+                    conn.releaseInterface(ivecEp.iface)
                 }
 
                 val paperEmpty = (portStatus >= 0 && (portStatus and 0x20) != 0) || reasons.contains("media-empty")
                 val portErr = (portStatus >= 0 && (portStatus and 0x08) == 0) || state == "stopped"
                 val detail = buildString {
                     append(modelName)
-                    if (ieee1284.isNotBlank()) append(" | IEEE-1284 OK")
+                    if (ippVerified) append(" | IPP-USB ✓")
+                    if (ivecEp != null) append(if (ippVerified) " + IVEC ✓" else " | Canon IVEC Ready")
+                    if (ieee1284.isNotBlank()) append(" | IEEE-1284")
                     if (reasons.isNotBlank()) append(" | $reasons")
                 }
 
                 val snap = PrinterSnapshot(
                     usbAttached = true,
                     permissionGranted = true,
+                    probed = true,
                     deviceName = modelName,
                     vidPid = vidPid(dev),
                     serialNumber = runCatching { dev.serialNumber ?: "" }.getOrDefault(""),
                     ieee1284Id = ieee1284,
-                    supportsIppUsb = ippEp != null,
+                    supportsIppUsb = ippEps.isNotEmpty(),
+                    ippVerified = ippVerified,
                     supportsCanonIvec = ivecEp != null,
                     printerState = if (paperEmpty) "paper_empty" else state,
                     stateReasons = reasons,
@@ -351,26 +418,53 @@ class UsbPrinterManager(context: Context) {
                 return@withContext Result.failure(IllegalStateException("USB permission not granted"))
             }
 
-            val ippEp = findEndpointPair(dev, USB_PROTO_IPP_USB)
+            val ippEps = findAllEndpointPairs(dev, USB_PROTO_IPP_USB)
             val ivecEp = findAnyBidirOrOutPrinterInterface(dev)
-
-            val useIpp = when (options.transport) {
-                TransportPreference.IPP_USB -> ippEp != null
-                TransportPreference.CANON_IVEC -> false
-                else -> ippEp != null
-            }
 
             val conn = usbManager.openDevice(dev)
                 ?: return@withContext Result.failure(IllegalStateException("Cannot open USB device"))
 
             try {
-                if (useIpp && ippEp != null) {
-                    return@withContext sendViaIppUsb(conn, ippEp, jobTitle, pwgFile, options, cancelFlag, onProgress)
+                when (options.transport) {
+                    TransportPreference.CANON_IVEC -> {
+                        if (ivecEp == null) {
+                            return@withContext Result.failure(IllegalStateException("No Canon IVEC (7/1/2) interface found"))
+                        }
+                        return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onProgress)
+                    }
+                    TransportPreference.IPP_USB -> {
+                        if (ippEps.isEmpty()) {
+                            return@withContext Result.failure(IllegalStateException("No IPP-over-USB (7/1/4) interface found"))
+                        }
+                        var lastErr: Throwable? = null
+                        for (ep in ippEps) {
+                            val res = sendViaIppUsb(conn, ep, jobTitle, pwgFile, options, cancelFlag, onProgress, checkAttrsFirst = true)
+                            if (res.isSuccess || cancelFlag.get()) return@withContext res
+                            lastErr = res.exceptionOrNull()
+                        }
+                        return@withContext Result.failure(lastErr ?: IllegalStateException("IPP-over-USB failed"))
+                    }
+                    else -> {
+                        var ippErr: String? = null
+                        if (ippEps.isNotEmpty()) {
+                            for (ep in ippEps) {
+                                val res = sendViaIppUsb(conn, ep, jobTitle, pwgFile, options, cancelFlag, onProgress, checkAttrsFirst = true)
+                                if (res.isSuccess || cancelFlag.get()) return@withContext res
+                                ippErr = res.exceptionOrNull()?.message
+                                log("IPP-USB attempt on if=${ep.iface.id} alt=${ep.iface.alternateSetting} skipped ($ippErr)")
+                            }
+                        }
+                        if (ivecEp != null) {
+                            if (ippErr != null) {
+                                log("Falling back cleanly to Canon IVEC (7/1/2)")
+                            }
+                            return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onProgress)
+                        }
+                        return@withContext Result.failure(
+                            IllegalStateException(ippErr ?: "No compatible USB Printer interface found")
+                        )
+                    }
                 }
-                if (ivecEp != null) {
-                    return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onProgress)
-                }
-                Result.failure(IllegalStateException("No compatible USB Printer interface found"))
             } catch (e: Exception) {
                 Result.failure(e)
             } finally {
@@ -386,18 +480,38 @@ class UsbPrinterManager(context: Context) {
         pwgFile: File,
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
-        onProgress: (Long, Long, String) -> Unit
+        onProgress: (Long, Long, String) -> Unit,
+        checkAttrsFirst: Boolean = true
     ): Result<String> {
-        if (!conn.claimInterface(ep.iface, true)) {
+        if (!claimAndSelectInterface(conn, ep.iface, "IPP-USB")) {
             return Result.failure(IllegalStateException("Failed to claim IPP-over-USB interface"))
         }
         var activeJobId: Int? = null
         try {
+            if (checkAttrsFirst) {
+                onProgress(0, pwgFile.length(), "Verifying IPP-over-USB...")
+                val probe = sendIppHttpRequest(
+                    conn, ep, IppProtocol.encodeGetPrinterAttributesRequest(), null, cancelFlag, 2500
+                )
+                if (probe.body == null || probe.httpStatus !in 200..299) {
+                    val reason = probe.errorReason ?: "HTTP ${probe.httpStatus} (${probe.statusLine})"
+                    return Result.failure(IllegalStateException(reason))
+                }
+                val parsedProbe = IppProtocol.parseResponse(probe.body)
+                if (!parsedProbe.isOk) {
+                    return Result.failure(IllegalStateException("IPP handshake 0x${parsedProbe.statusCode.toString(16)}"))
+                }
+                val formats = parsedProbe.stringList("document-format-supported")
+                if (formats.isNotEmpty() && "image/pwg-raster" !in formats) {
+                    return Result.failure(IllegalStateException("IPP endpoint lacks image/pwg-raster ($formats)"))
+                }
+            }
+
             val ippHeader = IppProtocol.encodePrintJobHeader(jobTitle, options, "image/pwg-raster")
             val totalSize = pwgFile.length()
             onProgress(0, totalSize, "Sending IPP job over USB...")
-            val rawResp = sendIppHttpRequest(conn, ep, ippHeader, pwgFile, cancelFlag, 60000) { sent ->
-                onProgress(sent, totalSize, "Streaming to Canon G2770...")
+            val httpRes = sendIppHttpRequest(conn, ep, ippHeader, pwgFile, cancelFlag, 60000) { sent ->
+                onProgress(sent, totalSize, "Streaming via IPP-USB...")
             }
             if (cancelFlag.get()) {
                 if (activeJobId != null) {
@@ -406,10 +520,14 @@ class UsbPrinterManager(context: Context) {
                 softResetInterface(conn, ep.iface.id)
                 return Result.failure(IllegalStateException("Job canceled"))
             }
-            if (rawResp == null) {
-                return Result.failure(IllegalStateException("No HTTP/IPP response from printer"))
+            if (httpRes.body == null) {
+                val reason = httpRes.errorReason ?: "No HTTP/IPP response (${httpRes.statusLine})"
+                return Result.failure(IllegalStateException(reason))
             }
-            val parsed = IppProtocol.parseResponse(rawResp)
+            if (httpRes.httpStatus !in 200..299) {
+                return Result.failure(IllegalStateException("Printer returned HTTP ${httpRes.httpStatus}"))
+            }
+            val parsed = IppProtocol.parseResponse(httpRes.body)
             activeJobId = parsed.intList("job-id").firstOrNull()
             if (!parsed.isOk) {
                 val msg = parsed.firstString("status-message").ifBlank { "IPP status 0x${parsed.statusCode.toString(16)}" }
@@ -431,14 +549,17 @@ class UsbPrinterManager(context: Context) {
         cancelFlag: AtomicBoolean,
         onProgress: (Long, Long, String) -> Unit
     ): Result<String> {
-        if (!conn.claimInterface(ep.iface, true)) {
+        if (!claimAndSelectInterface(conn, ep.iface, "Canon IVEC")) {
             return Result.failure(IllegalStateException("Failed to claim Canon USB Printer interface"))
         }
         try {
-            val totalBytes = pageFiles.sumOf { it.length() }
+            val totalBytes = pageFiles.sumOf { it.length() }.coerceAtLeast(1L)
             var sentBytes = 0L
-            val jobId = "00000001"
+            val jobId = CanonIvecProtocol.DEFAULT_JOB_ID
             val copies = options.copies.coerceIn(1, 20)
+
+            drainBulkInStatus(conn, ep.bulkIn, 30)
+            log("Starting Canon IVEC job: ${options.paperSize.label}, ${pageFiles.size}p x$copies (${totalBytes / 1024} KB/copy)")
 
             for (copy in 1..copies) {
                 if (cancelFlag.get()) {
@@ -446,11 +567,11 @@ class UsbPrinterManager(context: Context) {
                     return Result.failure(IllegalStateException("Job canceled"))
                 }
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.startJob(jobId, jobTitle))
-                drainBulkInStatus(conn, ep.bulkIn)
+                drainBulkInStatus(conn, ep.bulkIn, 120)
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setJobConfiguration(jobId))
-                drainBulkInStatus(conn, ep.bulkIn)
+                drainBulkInStatus(conn, ep.bulkIn, 80)
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setConfiguration(jobId, options))
-                drainBulkInStatus(conn, ep.bulkIn)
+                drainBulkInStatus(conn, ep.bulkIn, 80)
 
                 pageFiles.forEachIndexed { idx, file ->
                     if (cancelFlag.get()) {
@@ -461,6 +582,7 @@ class UsbPrinterManager(context: Context) {
                     writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setPageConfiguration(jobId, hasNext))
                     writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.sendDataHeader(jobId, file.length()))
 
+                    var sincePoll = 0L
                     FileInputStream(file).use { fis ->
                         val buf = ByteArray(BULK_CHUNK_SIZE)
                         while (true) {
@@ -472,14 +594,19 @@ class UsbPrinterManager(context: Context) {
                             if (n <= 0) break
                             writeBulkAll(conn, ep.bulkOut, if (n == buf.size) buf else buf.copyOf(n))
                             sentBytes += n
-                            onProgress(sentBytes / copies, totalBytes, "Copy $copy/$copies · Page ${idx + 1}/${pageFiles.size}")
+                            sincePoll += n
+                            if (sincePoll >= 524288L) {
+                                sincePoll = 0L
+                                drainBulkInStatus(conn, ep.bulkIn, 15)
+                            }
+                            onProgress(sentBytes / copies, totalBytes, "Canon IVEC · Copy $copy/$copies · Page ${idx + 1}/${pageFiles.size}")
                         }
                     }
-                    drainBulkInStatus(conn, ep.bulkIn)
+                    drainBulkInStatus(conn, ep.bulkIn, 150)
                 }
 
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endJob(jobId))
-                drainBulkInStatus(conn, ep.bulkIn)
+                drainBulkInStatus(conn, ep.bulkIn, 300)
             }
             log("Canon IVEC job completed ($sentBytes bytes)")
             return Result.success("Printed via Canon IVEC USB (${sentBytes / 1024} KB)")
@@ -505,7 +632,7 @@ class UsbPrinterManager(context: Context) {
                 ?: return@withContext Result.failure(IllegalStateException("No USB Printer interface"))
             val conn = usbManager.openDevice(dev)
                 ?: return@withContext Result.failure(IllegalStateException("Cannot open USB printer"))
-            if (!conn.claimInterface(ep.iface, true)) {
+            if (!claimAndSelectInterface(conn, ep.iface, "bridge")) {
                 conn.close()
                 return@withContext Result.failure(IllegalStateException("Cannot claim USB printer interface"))
             }
@@ -541,7 +668,7 @@ class UsbPrinterManager(context: Context) {
             val ep = findAnyBidirOrOutPrinterInterface(dev) ?: return@withContext false
             val conn = usbManager.openDevice(dev) ?: return@withContext false
             try {
-                if (!conn.claimInterface(ep.iface, true)) return@withContext false
+                if (!claimAndSelectInterface(conn, ep.iface, "soft_reset")) return@withContext false
                 try {
                     val ok = softResetInterface(conn, ep.iface.id)
                     log("USB SOFT_RESET -> $ok")
@@ -563,18 +690,21 @@ class UsbPrinterManager(context: Context) {
         cancelFlag: AtomicBoolean?,
         readTimeoutMs: Int,
         onBytesSent: ((Long) -> Unit)? = null
-    ): ByteArray? {
+    ): HttpIppResult {
         val totalLength = ippBytes.size.toLong() + (payloadFile?.length() ?: 0L)
         val httpHeader = (
             "POST /ipp/print HTTP/1.1\r\n" +
                 "Host: localhost\r\n" +
+                "User-Agent: ipp-usb\r\n" +
                 "Content-Type: application/ipp\r\n" +
                 "Content-Length: $totalLength\r\n" +
                 "Connection: keep-alive\r\n\r\n"
             ).toByteArray(StandardCharsets.US_ASCII)
 
-        writeBulkAll(conn, ep.bulkOut, httpHeader)
-        writeBulkAll(conn, ep.bulkOut, ippBytes)
+        val headPacket = ByteArray(httpHeader.size + ippBytes.size)
+        System.arraycopy(httpHeader, 0, headPacket, 0, httpHeader.size)
+        System.arraycopy(ippBytes, 0, headPacket, httpHeader.size, ippBytes.size)
+        writeBulkAll(conn, ep.bulkOut, headPacket)
 
         if (payloadFile != null) {
             var sent = 0L
@@ -597,18 +727,22 @@ class UsbPrinterManager(context: Context) {
         conn: UsbDeviceConnection,
         epIn: UsbEndpoint?,
         timeoutMs: Int
-    ): ByteArray? {
-        if (epIn == null) return null
+    ): HttpIppResult {
+        if (epIn == null) {
+            return HttpIppResult(0, "", null, "Printer has no Bulk IN endpoint for HTTP/IPP reply")
+        }
         val acc = ByteArrayOutputStream()
         val buf = ByteArray(4096)
         val deadline = System.currentTimeMillis() + timeoutMs
         var headerEnd = -1
+        var statusLine = ""
+        var httpStatus = 0
         var contentLength = -1
         var chunked = false
         var idleAfterHeader = 0
 
         while (System.currentTimeMillis() < deadline) {
-            val n = conn.bulkTransfer(epIn, buf, buf.size, 600)
+            val n = conn.bulkTransfer(epIn, buf, buf.size, 250)
             if (n > 0) {
                 idleAfterHeader = 0
                 acc.write(buf, 0, n)
@@ -618,12 +752,15 @@ class UsbPrinterManager(context: Context) {
                     val idx = indexOfCrlfCrlf(raw)
                     if (idx >= 0) {
                         val hdrText = String(raw, 0, idx, StandardCharsets.US_ASCII)
-                        if (hdrText.startsWith("HTTP/1.1 100")) {
+                        statusLine = hdrText.lineSequence().firstOrNull()?.trim().orEmpty()
+                        if (statusLine.startsWith("HTTP/1.1 100") || statusLine.startsWith("HTTP/1.0 100")) {
                             val rem = raw.copyOfRange(idx + 4, raw.size)
                             acc.reset()
                             acc.write(rem)
+                            statusLine = ""
                             continue
                         }
+                        httpStatus = statusLine.split(Regex("""\s+""")).getOrNull(1)?.toIntOrNull() ?: 0
                         headerEnd = idx + 4
                         hdrText.lines().forEach { line ->
                             val low = line.lowercase()
@@ -639,25 +776,30 @@ class UsbPrinterManager(context: Context) {
                 if (headerEnd >= 0) {
                     val bodyLen = raw.size - headerEnd
                     if (contentLength >= 0 && bodyLen >= contentLength) {
-                        return raw.copyOfRange(headerEnd, headerEnd + contentLength)
+                        return HttpIppResult(httpStatus, statusLine, raw.copyOfRange(headerEnd, headerEnd + contentLength))
                     }
                     if (chunked) {
                         val decoded = decodeChunkedIfComplete(raw, headerEnd)
-                        if (decoded != null) return decoded
+                        if (decoded != null) return HttpIppResult(httpStatus, statusLine, decoded)
                     }
                 }
             } else if (headerEnd >= 0 && contentLength < 0 && !chunked) {
                 idleAfterHeader++
                 if (idleAfterHeader >= 2 && acc.size() > headerEnd) {
                     val raw = acc.toByteArray()
-                    return raw.copyOfRange(headerEnd, raw.size)
+                    return HttpIppResult(httpStatus, statusLine, raw.copyOfRange(headerEnd, raw.size))
                 }
             }
         }
         val fallback = acc.toByteArray()
         return if (headerEnd >= 0 && fallback.size > headerEnd) {
-            fallback.copyOfRange(headerEnd, fallback.size)
-        } else null
+            HttpIppResult(httpStatus, statusLine, fallback.copyOfRange(headerEnd, fallback.size))
+        } else if (fallback.isNotEmpty()) {
+            val preview = String(fallback, 0, minOf(fallback.size, 80), StandardCharsets.US_ASCII).replace(Regex("""[\r\n]+"""), " ")
+            HttpIppResult(httpStatus, statusLine, null, "Partial HTTP response (${fallback.size}B): $preview")
+        } else {
+            HttpIppResult(0, "", null, "No HTTP/IPP response from printer (in=0x${epIn.address.toString(16)})")
+        }
     }
 
     private fun indexOfCrlfCrlf(data: ByteArray): Int {
@@ -710,12 +852,12 @@ class UsbPrinterManager(context: Context) {
         }
     }
 
-    private fun drainBulkInStatus(conn: UsbDeviceConnection, epIn: UsbEndpoint?) {
-        val data = readBulkOnce(conn, epIn, 1024, 30)
+    private fun drainBulkInStatus(conn: UsbDeviceConnection, epIn: UsbEndpoint?, timeoutMs: Int = 40) {
+        val data = readBulkOnce(conn, epIn, 2048, timeoutMs)
         if (data != null && data.isNotEmpty()) {
             val parsed = CanonIvecProtocol.parseStatusXml(data)
-            if (parsed.supportCode.isNotBlank() || parsed.detail.isNotBlank()) {
-                log("Printer IVEC: ${parsed.operationState} ${parsed.detail} ${parsed.supportCode}".trim())
+            if (parsed.supportCode.isNotBlank() || parsed.detail.isNotBlank() || parsed.operationState != "unknown") {
+                log("Printer IVEC: ${parsed.status} (${parsed.operationState}) ${parsed.detail} ${parsed.supportCode}".trim())
             }
         }
     }
@@ -734,7 +876,11 @@ class UsbPrinterManager(context: Context) {
 
     private fun queryDeviceId(conn: UsbDeviceConnection, ifNum: Int): String {
         val buf = ByteArray(512)
-        val n = conn.controlTransfer(0xA1, 0x00, 0, ifNum, buf, buf.size, 2000)
+        // USB Print 1.1 spec uses wIndex=(ifNum << 8) | alt; Canon cnijifusb uses wIndex=ifNum
+        var n = conn.controlTransfer(0xA1, 0x00, 0, ifNum, buf, buf.size, 2000)
+        if (n <= 2) {
+            n = conn.controlTransfer(0xA1, 0x00, 0, ifNum shl 8, buf, buf.size, 2000)
+        }
         if (n <= 2) return ""
         val declared = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
         val len = (declared - 2).coerceIn(0, n - 2)
@@ -748,7 +894,8 @@ class UsbPrinterManager(context: Context) {
     }
 
     private fun softResetInterface(conn: UsbDeviceConnection, ifNum: Int): Boolean {
-        return conn.controlTransfer(0x21, 0x02, 0, ifNum, null, 0, 2000) >= 0
+        return conn.controlTransfer(0x21, 0x02, 0, ifNum, null, 0, 2000) >= 0 ||
+            conn.controlTransfer(0x23, 0x02, 0, ifNum, null, 0, 2000) >= 0
     }
 
     private fun vidPid(dev: UsbDevice?): String {

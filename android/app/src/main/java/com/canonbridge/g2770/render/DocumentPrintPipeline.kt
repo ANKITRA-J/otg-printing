@@ -14,6 +14,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.canonbridge.g2770.engine.PageSelector
 import com.canonbridge.g2770.engine.PwgRasterEncoder
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrinterSnapshot
+import com.canonbridge.g2770.model.QualityMode
+import com.canonbridge.g2770.model.TransportPreference
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -97,13 +100,32 @@ object DocumentPrintPipeline {
     }
 
     /**
+     * Resolves safe raster DPI: Canon G2770 IVEC requires 600 DPI (hardware resolution_base),
+     * while 300 DPI is used only when verified IPP-over-USB advertises 300 DPI support.
+     */
+    fun resolveEncodeDpi(snapshot: PrinterSnapshot, options: PrintOptions): Int {
+        if (options.quality == QualityMode.HIGH_600) return 600
+        return when (options.transport) {
+            TransportPreference.CANON_IVEC -> 600
+            TransportPreference.IPP_USB -> {
+                if (snapshot.supportedResolutions.isEmpty() || 300 in snapshot.supportedResolutions) 300 else 600
+            }
+            TransportPreference.CLOUD_BRIDGE -> options.quality.dpi
+            TransportPreference.AUTO -> {
+                if (snapshot.ippVerified && 300 in snapshot.supportedResolutions) 300 else 600
+            }
+        }
+    }
+
+    /**
      * Generates a self-contained PWG-Raster test page (0 external files needed) to verify ink & USB.
      */
     suspend fun encodeDiagnosticTestPage(
         context: Context,
-        options: PrintOptions
+        options: PrintOptions,
+        dpiOverride: Int? = null
     ): EncodedJobFiles = withContext(Dispatchers.IO) {
-        val dpi = options.quality.dpi
+        val dpi = dpiOverride ?: options.quality.dpi
         val (widthPx, heightPx) = options.paperSize.pixelSizeForDpi(dpi)
         val combinedFile = File.createTempFile("canon_test_all_", ".pwg", context.cacheDir)
         val singleFile = File.createTempFile("canon_test_p0_", ".pwg", context.cacheDir)
@@ -148,9 +170,10 @@ object DocumentPrintPipeline {
         isPdf: Boolean,
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
+        dpiOverride: Int? = null,
         onStatus: (String) -> Unit
     ): EncodedJobFiles = withContext(Dispatchers.IO) {
-        val dpi = options.quality.dpi
+        val dpi = dpiOverride ?: options.quality.dpi
         val (targetW, targetH) = options.paperSize.pixelSizeForDpi(dpi)
         val combinedFile = File.createTempFile("canon_job_", ".pwg", context.cacheDir)
         val pageFiles = mutableListOf<File>()

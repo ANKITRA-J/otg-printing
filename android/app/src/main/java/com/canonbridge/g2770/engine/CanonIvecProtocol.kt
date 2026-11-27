@@ -11,6 +11,8 @@ import java.util.Locale
  * for direct USB Class 7/1/2 bidirectional communication.
  */
 object CanonIvecProtocol {
+    const val DEFAULT_JOB_ID = "00000002"
+
     data class IvecStatus(
         val operationState: String = "unknown",
         val status: String = "unknown",
@@ -18,45 +20,50 @@ object CanonIvecProtocol {
         val supportCode: String = ""
     )
 
-    fun startJob(jobId: String = "00000001", jobName: String = "AndroidPrint"): ByteArray {
-        val safeName = xmlEscape(jobName.take(40))
-        val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/"><ivec:contents><ivec:operation>StartJob</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><ivec:bidi>0</ivec:bidi><vcn:forcepmdetection>OFF</vcn:forcepmdetection><ivec:jobname>$safeName</ivec:jobname><ivec:username>android</ivec:username><ivec:computername>phone</ivec:computername><ivec:job_description/><vcn:host_environment>linux</vcn:host_environment></ivec:param_set></ivec:contents></cmd>"""
+    fun startJob(jobId: String = DEFAULT_JOB_ID, jobName: String = "AndroidPrint"): ByteArray {
+        val safeName = xmlEscape(jobName.take(40)).replace("]]>", "]] ")
+        val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/"><ivec:contents><ivec:operation>StartJob</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><ivec:bidi>0</ivec:bidi><vcn:forcepmdetection>OFF</vcn:forcepmdetection><ivec:jobname/><ivec:username/><ivec:computername/><ivec:job_description><![CDATA[$safeName]]></ivec:job_description><vcn:host_environment>linux</vcn:host_environment></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun setJobConfiguration(jobId: String = "00000001", now: Date = Date()): ByteArray {
+    fun setJobConfiguration(jobId: String = DEFAULT_JOB_ID, now: Date = Date()): ByteArray {
         val fmt = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(now)
         val xml = """<?xml version="1.0" encoding="utf-8"?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>SetJobConfiguration</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><ivec:mismatch_mode>none</ivec:mismatch_mode><ivec:datetime>$fmt</ivec:datetime></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun setConfiguration(jobId: String = "00000001", options: PrintOptions): ByteArray {
+    fun setConfiguration(jobId: String = DEFAULT_JOB_ID, options: PrintOptions): ByteArray {
         val borderless = if (options.paperSize.borderless) "ON" else "OFF"
         val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>SetConfiguration</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><ivec:papersize>${options.paperSize.pwgMedia}</ivec:papersize><ivec:papertype>${options.mediaType.canonIvecType}</ivec:papertype><ivec:borderlessprint>$borderless</ivec:borderlessprint><ivec:printcolormode>${options.colorMode.ivecColorMode}</ivec:printcolormode><ivec:duplexprint>OFF</ivec:duplexprint></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun setPageConfiguration(jobId: String = "00000001", hasNextPage: Boolean): ByteArray {
+    fun setPageConfiguration(jobId: String = DEFAULT_JOB_ID, hasNextPage: Boolean): ByteArray {
         val next = if (hasNextPage) "ON" else "OFF"
         val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/"><ivec:contents><ivec:operation>VendorCmd</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><vcn:ijoperation>SetPageConfiguration</vcn:ijoperation><vcn:nextpage>$next</vcn:nextpage></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun sendDataHeader(jobId: String = "00000001", dataSize: Long): ByteArray {
+    fun sendDataHeader(jobId: String = DEFAULT_JOB_ID, dataSize: Long): ByteArray {
         val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>SendData</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID><ivec:format>PWGRaster</ivec:format><ivec:datasize>$dataSize</ivec:datasize></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun endJob(jobId: String = "00000001"): ByteArray {
+    fun endJob(jobId: String = DEFAULT_JOB_ID): ByteArray {
         val xml = """<?xml version="1.0" encoding="utf-8" ?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>EndJob</ivec:operation><ivec:param_set servicetype="print"><ivec:jobID>$jobId</ivec:jobID></ivec:param_set></ivec:contents></cmd>"""
         return xml.toByteArray(StandardCharsets.UTF_8)
     }
 
     fun parseStatusXml(raw: ByteArray): IvecStatus {
         val text = String(raw, StandardCharsets.UTF_8)
-        val opState = extractTag(text, "operation_state") ?: "unknown"
-        val status = extractTag(text, "status") ?: opState
-        val detail = extractTag(text, "statusDetail") ?: extractTag(text, "detail") ?: ""
+        val opState = extractTag(text, "operation_state")
+            ?: extractTag(text, "response")
+            ?: "unknown"
+        val status = extractTag(text, "status") ?: extractTag(text, "operation") ?: opState
+        val detail = extractTag(text, "statusDetail")
+            ?: extractTag(text, "response_detail")
+            ?: extractTag(text, "detail")
+            ?: ""
         val code = extractTag(text, "supportCode") ?: extractTag(text, "errorCode") ?: ""
         return IvecStatus(
             operationState = opState.lowercase(Locale.US),

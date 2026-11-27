@@ -63,7 +63,7 @@ object PwgRasterEncoder {
 
         putCString(header, OFF_MEDIA_CLASS, 64, "PwgRaster")
         putCString(header, OFF_MEDIA_TYPE, 64, mediaTypeId)
-        putCString(header, OFF_RENDER_INTENT, 64, "perceptual")
+        putCString(header, OFF_RENDER_INTENT, 64, "auto")
         putCString(header, OFF_PAGE_SIZE_NAME, 64, paperSize.ppdName)
 
         val numColors = if (colorMode == ColorMode.BW) 1 else 3

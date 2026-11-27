@@ -4,6 +4,10 @@ import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.MediaType
 import com.canonbridge.g2770.model.PaperSize
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrinterSnapshot
+import com.canonbridge.g2770.model.QualityMode
+import com.canonbridge.g2770.model.TransportPreference
+import com.canonbridge.g2770.render.DocumentPrintPipeline
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
@@ -18,6 +22,10 @@ class ProtocolTest {
         assertEquals(0, req[1].toInt())
         assertEquals(0x00, req[2].toInt())
         assertEquals(0x0B, req[3].toInt())
+
+        val valReq = IppProtocol.encodeValidateJobRequest("Doc", PrintOptions())
+        assertEquals(0x00, valReq[2].toInt())
+        assertEquals(0x04, valReq[3].toInt())
 
         // Synthesize minimal IPP Get-Printer-Attributes OK response
         val resp = ByteArrayOutputStream()
@@ -50,7 +58,11 @@ class ProtocolTest {
             mediaType = MediaType.GLOSSY_GOLD,
             colorMode = ColorMode.BW
         )
-        val cfg = String(CanonIvecProtocol.setConfiguration("00000001", opts), StandardCharsets.UTF_8)
+        val start = String(CanonIvecProtocol.startJob(jobName = "TestDoc"), StandardCharsets.UTF_8)
+        assertTrue(start.contains("<ivec:jobID>00000002</ivec:jobID>"))
+        assertTrue(start.contains("<![CDATA[TestDoc]]>"))
+
+        val cfg = String(CanonIvecProtocol.setConfiguration(options = opts), StandardCharsets.UTF_8)
         assertTrue(cfg.contains("<ivec:papersize>na_index-4x6_4x6in</ivec:papersize>"))
         assertTrue(cfg.contains("<ivec:papertype>custom-media-type-canon-3</ivec:papertype>"))
         assertTrue(cfg.contains("<ivec:borderlessprint>ON</ivec:borderlessprint>"))
@@ -61,5 +73,32 @@ class ProtocolTest {
         assertEquals("stopped", st.operationState)
         assertEquals("media_empty", st.detail)
         assertEquals("1000", st.supportCode)
+    }
+
+    @Test
+    fun `resolveEncodeDpi forces 600 DPI for Canon IVEC or unverified IPP`() {
+        val fastOpts = PrintOptions(quality = QualityMode.FAST_300, transport = TransportPreference.AUTO)
+        assertEquals(600, DocumentPrintPipeline.resolveEncodeDpi(PrinterSnapshot(), fastOpts))
+        assertEquals(
+            600,
+            DocumentPrintPipeline.resolveEncodeDpi(
+                PrinterSnapshot(ippVerified = true, supportedResolutions = listOf(600)),
+                fastOpts
+            )
+        )
+        assertEquals(
+            300,
+            DocumentPrintPipeline.resolveEncodeDpi(
+                PrinterSnapshot(ippVerified = true, supportedResolutions = listOf(300, 600)),
+                fastOpts
+            )
+        )
+        assertEquals(
+            600,
+            DocumentPrintPipeline.resolveEncodeDpi(
+                PrinterSnapshot(ippVerified = true, supportedResolutions = listOf(300, 600)),
+                fastOpts.copy(transport = TransportPreference.CANON_IVEC)
+            )
+        )
     }
 }
