@@ -77,6 +77,8 @@ class ProtocolTest {
 
     @Test
     fun `resolveEncodeDpi forces 600 DPI for Canon IVEC or unverified IPP`() {
+        assertEquals(QualityMode.HIGH_600, PrintOptions().quality)
+        assertEquals(600, DocumentPrintPipeline.resolveEncodeDpi(PrinterSnapshot(), PrintOptions()))
         val fastOpts = PrintOptions(quality = QualityMode.FAST_300, transport = TransportPreference.AUTO)
         assertEquals(600, DocumentPrintPipeline.resolveEncodeDpi(PrinterSnapshot(), fastOpts))
         assertEquals(

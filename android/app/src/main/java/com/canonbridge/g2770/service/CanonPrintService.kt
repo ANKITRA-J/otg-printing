@@ -68,8 +68,7 @@ class CanonPrintService : PrintService() {
                     .addMediaSize(PrintAttributes.MediaSize.NA_INDEX_4X6, false)
                     .addMediaSize(PrintAttributes.MediaSize("NA_INDEX_5X7", "5\" × 7\"", 5000, 7000), false)
                     .addMediaSize(PrintAttributes.MediaSize.NA_LEGAL, false)
-                    .addResolution(PrintAttributes.Resolution("300dpi", "Standard 300 DPI", 300, 300), true)
-                    .addResolution(PrintAttributes.Resolution("600dpi", "High 600 DPI", 600, 600), false)
+                    .addResolution(PrintAttributes.Resolution("600dpi", "Canon 600 DPI", 600, 600), true)
                     .setColorModes(
                         PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
                         PrintAttributes.COLOR_MODE_COLOR
@@ -121,11 +120,10 @@ class CanonPrintService : PrintService() {
         val attrs = info.attributes
         val paper = mapMediaSize(attrs.mediaSize)
         val color = if (attrs.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) ColorMode.BW else ColorMode.COLOR
-        val quality = if ((attrs.resolution?.horizontalDpi ?: 300) >= 600) QualityMode.HIGH_600 else QualityMode.FAST_300
         val opts = PrintOptions(
             paperSize = paper,
             colorMode = color,
-            quality = quality,
+            quality = QualityMode.HIGH_600,
             copies = info.copies.coerceIn(1, 20),
             pageSet = PageSet.ALL,
             pageOrder = PageOrder.NORMAL,

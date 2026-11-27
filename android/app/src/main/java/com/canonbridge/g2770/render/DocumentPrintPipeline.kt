@@ -194,7 +194,7 @@ object DocumentPrintPipeline {
                             combinedOut.write(PwgRasterEncoder.MAGIC_BYTES)
                             pages.forEachIndexed { orderIdx, pageIdx ->
                                 if (cancelFlag.get()) throw IllegalStateException("Canceled")
-                                onStatus("Rendering page ${orderIdx + 1}/${pages.size} (${dpi} DPI)...")
+                                onStatus("Preparing page ${orderIdx + 1}/${pages.size}...")
                                 val pFile = File.createTempFile("canon_p${orderIdx}_", ".pwg", context.cacheDir)
                                 pageFiles.add(pFile)
                                 renderer.openPage(pageIdx).use { page ->
@@ -214,7 +214,7 @@ object DocumentPrintPipeline {
                     }
                 }
             } else {
-                onStatus("Preparing image (${dpi} DPI)...")
+                onStatus("Preparing image...")
                 val pFile = File.createTempFile("canon_img_", ".pwg", context.cacheDir)
                 pageFiles.add(pFile)
                 val maxEdge = maxOf(targetW, targetH)

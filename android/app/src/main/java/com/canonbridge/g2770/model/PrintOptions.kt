@@ -82,7 +82,7 @@ data class PrintOptions(
     val paperSize: PaperSize = PaperSize.A4,
     val mediaType: MediaType = MediaType.PLAIN,
     val colorMode: ColorMode = ColorMode.COLOR,
-    val quality: QualityMode = QualityMode.FAST_300,
+    val quality: QualityMode = QualityMode.HIGH_600,
     val copies: Int = 1,
     val pageSet: PageSet = PageSet.ALL,
     val pageRanges: String = "",

@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.canonbridge.g2770.bridge.CloudBridgeService
 import com.canonbridge.g2770.bridge.CloudPrintClient
+import com.canonbridge.g2770.bridge.LanDiscovery
 import com.canonbridge.g2770.model.PageOrder
 import com.canonbridge.g2770.model.PageSet
 import com.canonbridge.g2770.model.PrintJobHistoryItem
@@ -49,6 +50,9 @@ class MainActivity : ComponentActivity() {
     private var showDuplexDialog by mutableStateOf(false)
     private var jobHistory by mutableStateOf<List<PrintJobHistoryItem>>(emptyList())
     private var bridgeSettings by mutableStateOf(BridgeSettingsUi())
+    private var phoneIp by mutableStateOf<String?>(null)
+    private var isScanningServer by mutableStateOf(false)
+    private var lanDiscoveryNote by mutableStateOf<String?>(null)
 
     private var activeCancelFlag: AtomicBoolean? = null
 
@@ -68,6 +72,10 @@ class MainActivity : ComponentActivity() {
         usbManager = UsbPrinterManager(this)
         usbManager.startMonitoring()
         loadSavedSettings()
+        phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
+        if (bridgeSettings.httpBaseUrl.isBlank() && bridgeSettings.wsUrl.isBlank() && phoneIp != null) {
+            triggerLanScan(userInitiated = false)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -102,6 +110,9 @@ class MainActivity : ComponentActivity() {
                 bridgeRunning = bridgeRunning,
                 bridgeStatusText = bridgeStatus,
                 bridgeSettings = bridgeSettings,
+                phoneIp = phoneIp,
+                isScanningServer = isScanningServer,
+                lanDiscoveryNote = lanDiscoveryNote,
                 onPickFile = {
                     openDocLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png", "image/*"))
                 },
@@ -140,7 +151,7 @@ class MainActivity : ComponentActivity() {
                         pageSet = PageSet.EVEN,
                         pageOrder = PageOrder.REVERSE
                     )
-                    statusMessage = "Switched to Even Pages (Reverse order) — tap Print Directly when ready!"
+                    statusMessage = "Switched to Back Sides (Even, Reverse) — tap Print Now when ready"
                 },
                 onSaveBridgeSettings = { saveSettings(it) },
                 onToggleBridgeService = { enable ->
@@ -155,6 +166,7 @@ class MainActivity : ComponentActivity() {
                         CloudBridgeService.stop(this)
                     }
                 },
+                onScanForServer = { triggerLanScan(userInitiated = true) },
                 onOpenSystemPrintSettings = {
                     startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
                 }
@@ -242,7 +254,7 @@ class MainActivity : ComponentActivity() {
                 usbManager.snapshot.value
             }
             val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
-            printProgress = PrintProgressUi(true, 0.25f, "Generating Canon G2770 test page (${effectiveDpi} DPI)...")
+            printProgress = PrintProgressUi(true, 0.25f, "Generating test print...")
             val encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, printOptions, effectiveDpi)
             try {
                 val res = usbManager.printPwgJobFile(
@@ -361,12 +373,50 @@ class MainActivity : ComponentActivity() {
         return uri.lastPathSegment ?: "document"
     }
 
+    private fun triggerLanScan(userInitiated: Boolean) {
+        if (isScanningServer) return
+        val netInfo = LanDiscovery.inspectPhoneNetwork()
+        phoneIp = netInfo.phoneIp
+        if (netInfo.subnetPrefix == null) {
+            if (userInitiated) {
+                lanDiscoveryNote = "Connect to Wi-Fi first to find a bridge server on your network."
+            }
+            return
+        }
+        isScanningServer = true
+        lanDiscoveryNote = "Scanning ${netInfo.subnetPrefix}.x for Canon Bridge Server..."
+        lifecycleScope.launch {
+            try {
+                val found = LanDiscovery.scanForBridgeServer()
+                if (found != null) {
+                    val updated = bridgeSettings.copy(
+                        wsUrl = found.wsUrl,
+                        httpBaseUrl = found.httpUrl
+                    )
+                    saveSettings(updated)
+                    lanDiscoveryNote = "Found Bridge Server at ${found.host}:8080"
+                } else {
+                    lanDiscoveryNote = if (userInitiated) {
+                        "No Bridge Server found on ${netInfo.subnetPrefix}.x:8080 (not needed for USB-C printing)."
+                    } else {
+                        null
+                    }
+                }
+            } finally {
+                isScanningServer = false
+            }
+        }
+    }
+
     private fun loadSavedSettings() {
+        val hasCustomUrls = prefs.getBoolean("user_configured_urls", false)
+        val rawWs = if (hasCustomUrls) prefs.getString("ws_url", "").orEmpty() else ""
+        val rawHttp = if (hasCustomUrls) prefs.getString("http_url", "").orEmpty() else ""
         bridgeSettings = BridgeSettingsUi(
-            wsUrl = prefs.getString("ws_url", "ws://192.168.1.6:8080/ws/device") ?: "ws://192.168.1.6:8080/ws/device",
+            wsUrl = rawWs,
             deviceId = prefs.getString("device_id", "device1") ?: "device1",
             deviceToken = prefs.getString("device_token", "") ?: "",
-            httpBaseUrl = prefs.getString("http_url", "http://192.168.1.6:8080") ?: "http://192.168.1.6:8080",
+            httpBaseUrl = rawHttp,
             httpUsername = prefs.getString("http_user", "admin") ?: "admin",
             httpPassword = prefs.getString("http_pass", "") ?: ""
         )
@@ -375,6 +425,7 @@ class MainActivity : ComponentActivity() {
     private fun saveSettings(newSettings: BridgeSettingsUi) {
         bridgeSettings = newSettings
         prefs.edit()
+            .putBoolean("user_configured_urls", true)
             .putString("ws_url", newSettings.wsUrl.trim())
             .putString("device_id", newSettings.deviceId.trim())
             .putString("device_token", newSettings.deviceToken.trim())
