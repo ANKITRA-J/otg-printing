@@ -85,4 +85,86 @@ class PwgRasterEncoderTest {
         // Repeated-line count for 2 identical rows must be 1 (= 2 rows) at offset 4 + 1796
         assertEquals(1, bytes[4 + 1796].toInt() and 0xFF)
     }
+
+    @Test
+    fun `diagnostic test page CMYK bar geometry roundtrips 4800px rows cleanly`() {
+        val w = 4800
+        val h = 400 // Spans > 256 identical rows to exercise repeat boundary cleanly
+        val out = ByteArrayOutputStream()
+        val writer = PwgRasterEncoder.PageStreamWriter(
+            out = out,
+            widthPx = w,
+            heightPx = h,
+            colorMode = ColorMode.COLOR,
+            writeMagic = true,
+            dpi = 600,
+            paperSize = PaperSize.A4,
+            mediaTypeId = "plain"
+        )
+        val whiteRow = IntArray(w) { 0xFFFFFFFF.toInt() }
+        val barRow = IntArray(w) { x ->
+            when {
+                x in 50..69 || x in 4730..4749 -> 0xFF000000.toInt()
+                x in 110..1244 -> 0xFF00FFFF.toInt()
+                x in 1260..2394 -> 0xFFFF00FF.toInt()
+                x in 2410..3544 -> 0xFFFFFF00.toInt()
+                x in 3560..4694 -> 0xFF000000.toInt()
+                else -> 0xFFFFFFFF.toInt()
+            }
+        }
+        val gradRow = IntArray(w) { x ->
+            (0xFF shl 24) or (((x * 7) and 0xFF) shl 16) or (((x * 13) and 0xFF) shl 8) or ((x * 29) and 0xFF)
+        }
+
+        val scratch = ByteArray(w * 3)
+        repeat(60) { writer.writeArgbRow(whiteRow, scratch) }
+        writer.writeArgbRow(gradRow, scratch)
+        repeat(270) { writer.writeArgbRow(barRow, scratch) }
+        repeat(h - 331) { writer.writeArgbRow(whiteRow, scratch) }
+        writer.finish()
+
+        val encoded = out.toByteArray()
+        var pos = 4 + 1796
+        var decodedRows = 0
+        val rowBuf = ByteArray(w * 3)
+        while (pos < encoded.size) {
+            val rep = (encoded[pos++].toInt() and 0xFF) + 1
+            var outIdx = 0
+            while (outIdx < w * 3) {
+                val cmd = encoded[pos++].toInt() and 0xFF
+                if (cmd < 128) {
+                    val cnt = cmd + 1
+                    val r = encoded[pos++]
+                    val g = encoded[pos++]
+                    val b = encoded[pos++]
+                    repeat(cnt) {
+                        rowBuf[outIdx++] = r
+                        rowBuf[outIdx++] = g
+                        rowBuf[outIdx++] = b
+                    }
+                } else {
+                    val cnt = 257 - cmd
+                    System.arraycopy(encoded, pos, rowBuf, outIdx, cnt * 3)
+                    pos += cnt * 3
+                    outIdx += cnt * 3
+                }
+            }
+            assertEquals(w * 3, outIdx)
+            repeat(rep) {
+                val y = decodedRows++
+                val expected = when {
+                    y == 60 -> gradRow
+                    y in 61..330 -> barRow
+                    else -> whiteRow
+                }
+                for (x in 0 until w) {
+                    val px = expected[x]
+                    assertEquals("R mismatch at ($x,$y)", (px ushr 16) and 0xFF, rowBuf[x * 3].toInt() and 0xFF)
+                    assertEquals("G mismatch at ($x,$y)", (px ushr 8) and 0xFF, rowBuf[x * 3 + 1].toInt() and 0xFF)
+                    assertEquals("B mismatch at ($x,$y)", px and 0xFF, rowBuf[x * 3 + 2].toInt() and 0xFF)
+                }
+            }
+        }
+        assertEquals(h, decodedRows)
+    }
 }
