@@ -358,28 +358,43 @@ private fun PrinterBannerCard(
 
             if (printer.markerNames.isNotEmpty() && printer.markerLevels.size == printer.markerNames.size) {
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    printer.markerNames.take(4).forEachIndexed { i, name ->
-                        val lvl = printer.markerLevels[i].coerceIn(0, 100)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "${name.take(8)} $lvl%",
-                                fontSize = 10.sp,
-                                color = Color(0xFFCBD5E1),
-                                maxLines = 1
-                            )
-                            LinearProgressIndicator(
-                                progress = { lvl / 100f },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(2.dp)),
-                                color = AccentSky,
-                                trackColor = PanelDark
-                            )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    printer.markerNames.zip(printer.markerLevels).take(6).chunked(4).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowItems.forEach { (name, rawLvl) ->
+                                val shortName = name.take(10)
+                                val label = when {
+                                    rawLvl >= 0 -> "$shortName ${rawLvl.coerceIn(0, 100)}%"
+                                    rawLvl == -3 -> "$shortName OK"
+                                    else -> "$shortName --"
+                                }
+                                val frac = when {
+                                    rawLvl >= 0 -> rawLvl.coerceIn(0, 100) / 100f
+                                    rawLvl == -3 -> 1f
+                                    else -> 0f
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        label,
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFCBD5E1),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp)),
+                                        color = AccentSky,
+                                        trackColor = PanelDark
+                                    )
+                                }
+                            }
                         }
                     }
                 }

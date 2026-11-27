@@ -118,7 +118,8 @@ object DocumentPrintPipeline {
     }
 
     /**
-     * Generates a self-contained PWG-Raster test page (0 external files needed) to verify ink & USB.
+     * Generates a compact stacked Black/C/M/Y nozzle-check stripe near the top of the sheet
+     * (no text or outer border, minimal ink and paper usage, separate rows per ink channel).
      */
     suspend fun encodeDiagnosticTestPage(
         context: Context,
@@ -130,31 +131,27 @@ object DocumentPrintPipeline {
         val combinedFile = File.createTempFile("canon_test_all_", ".pwg", context.cacheDir)
         val singleFile = File.createTempFile("canon_test_p0_", ".pwg", context.cacheDir)
 
-        val bmp = Bitmap.createBitmap(widthPx, minOf(heightPx, 1800), Bitmap.Config.ARGB_8888)
+        val scale = dpi / 600f
+        val marginX = (60f * scale).coerceAtLeast(16f)
+        val topY = (24f * scale).coerceAtLeast(8f)
+        val barH = (48f * scale).coerceAtLeast(16f)
+        val gap = (12f * scale).coerceAtLeast(4f)
+        val bars = intArrayOf(Color.BLACK, Color.CYAN, Color.MAGENTA, Color.YELLOW)
+        val bmpHeight = minOf(heightPx, kotlin.math.ceil(topY + bars.size * barH + (bars.size - 1) * gap + 24f * scale).toInt().coerceAtLeast(64))
+
+        val bmp = Bitmap.createBitmap(widthPx, bmpHeight, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.WHITE)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            paint.color = Color.BLACK
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = (dpi / 30f)
-            canvas.drawRect(60f, 60f, widthPx - 60f, bmp.height - 60f, paint)
-
-            paint.style = Paint.Style.FILL
-            paint.textSize = dpi * 0.28f
-            canvas.drawText("Canon PIXMA G2770 Native Print Test", 110f, dpi * 0.65f, paint)
-            paint.textSize = dpi * 0.17f
-            canvas.drawText("Paper: ${options.paperSize.label} | ${dpi} DPI | ${options.colorMode.label}", 110f, dpi * 1.05f, paint)
-
-            // Cyan, Magenta, Yellow, Black ink purge blocks
-            val barTop = dpi * 1.4f
-            val barH = dpi * 0.45f
-            val barW = (widthPx - 260f) / 4f
-            val bars = intArrayOf(Color.CYAN, Color.MAGENTA, Color.YELLOW, Color.BLACK)
+            val paint = Paint().apply {
+                style = Paint.Style.FILL
+                isAntiAlias = false
+            }
+            val rightX = (widthPx - marginX).coerceAtLeast(marginX + 16f)
             bars.forEachIndexed { idx, col ->
                 paint.color = col
-                val left = 110f + idx * (barW + 15f)
-                canvas.drawRect(left, barTop, left + barW, barTop + barH, paint)
+                val y = topY + idx * (barH + gap)
+                canvas.drawRect(marginX, y, rightX, y + barH, paint)
             }
 
             writeBitmapAsSinglePwg(bmp, widthPx, heightPx, singleFile, combinedFile, options, dpi)
