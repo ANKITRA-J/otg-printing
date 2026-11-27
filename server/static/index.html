@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Canon G2770 WiFi Bridge</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #151e31;
+      --panel: #0f172a;
+      --border: #2a3750;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #082f49;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+      line-height: 1.4;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0; font-weight: 700; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 10px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .section-title {
+      font-size: 0.9rem; font-weight: 700; letter-spacing: 0.02em;
+      color: #cbd5e1; margin: 14px 0 8px; text-transform: uppercase;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 11px; border-radius: 999px; font-size: 0.84rem;
+      background: var(--panel); border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err); flex-shrink: 0; }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin: 0 0 5px; }
+    input, select, button {
+      width: 100%; padding: 10px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--text);
+      font-size: 0.96rem;
+    }
+    input:focus, select:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 540px) { .grid2 { grid-template-columns: 1fr; } }
+
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      text-align: center;
+      cursor: pointer;
+      background: var(--panel);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.dragover { border-color: var(--accent); background: #0c2239; }
+    .dropzone input[type=file] { display: none; }
+    .preview-box {
+      display: flex; align-items: center; gap: 12px; text-align: left;
+      margin-top: 10px; padding: 10px; border-radius: 10px;
+      background: #0b1325; border: 1px solid var(--border);
+    }
+    .preview-box img {
+      width: 56px; height: 56px; object-fit: cover; border-radius: 6px;
+      border: 1px solid var(--border); background: #000;
+    }
+    .pdf-badge {
+      width: 56px; height: 56px; border-radius: 6px; display: flex;
+      align-items: center; justify-content: center; font-weight: 800;
+      font-size: 0.85rem; background: #7f1d1d; color: #fecaca; flex-shrink: 0;
+    }
+
+    .seg {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+      gap: 6px; background: var(--panel); padding: 4px; border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .seg button {
+      border: none; background: transparent; color: var(--muted);
+      padding: 8px 6px; font-size: 0.88rem; font-weight: 600; cursor: pointer;
+      border-radius: 7px;
+    }
+    .seg button.active { background: var(--accent); color: var(--accent-dark); }
+
+    .check-row {
+      display: flex; align-items: center; gap: 8px; margin-top: 12px;
+      font-size: 0.9rem; color: #e2e8f0; cursor: pointer;
+    }
+    .check-row input { width: auto; accent-color: var(--accent); }
+
+    .tip {
+      margin-top: 10px; padding: 9px 12px; border-radius: 9px;
+      background: #0f2036; border: 1px solid #1e3a5f;
+      font-size: 0.82rem; color: #bae6fd;
+    }
+
+    button.primary {
+      background: var(--accent); color: var(--accent-dark); font-weight: 700;
+      border: none; cursor: pointer; margin-top: 14px; font-size: 1rem; padding: 12px;
+    }
+    button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      width: auto; padding: 6px 12px; font-size: 0.84rem; cursor: pointer;
+    }
+    button.danger {
+      width: auto; padding: 5px 10px; font-size: 0.8rem; cursor: pointer;
+      background: #450a0a; border-color: #991b1b; color: #fecaca;
+    }
+
+    .job {
+      padding: 11px 0; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 10px; align-items: center;
+    }
+    .job:first-child { border-top: none; }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+    .status-msg { margin-top: 10px; font-size: 0.9rem; min-height: 1.2em; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <h1>Canon PIXMA G2770 Bridge</h1>
+      <button id="logoutBtn" class="secondary hidden" onclick="logout()">Log out</button>
+    </div>
+
+    <div id="loginCard" class="card hidden">
+      <h2 style="margin:0 0 12px;font-size:1.1rem;">Sign in to Print</h2>
+      <form onsubmit="handleLogin(event)">
+        <div style="margin-bottom:10px;">
+          <label for="username">Username</label>
+          <input id="username" autocomplete="username" required />
+        </div>
+        <div>
+          <label for="password">Password</label>
+          <input id="password" type="password" autocomplete="current-password" required />
+        </div>
+        <button class="primary" type="submit">Sign in</button>
+        <div id="loginError" class="status-msg" style="color:#fca5a5;"></div>
+      </form>
+    </div>
+
+    <div id="appArea" class="hidden">
+      <div class="card">
+        <div class="row-between">
+          <div class="row">
+            <span class="pill"><span id="bridgeDot" class="dot"></span><span id="bridgeText">ESP32 Offline</span></span>
+            <span class="pill"><span id="printerDot" class="dot"></span><span id="printerText">Printer Disconnected</span></span>
+          </div>
+          <div class="row">
+            <button class="secondary" type="button" onclick="refreshStatus()">Refresh</button>
+            <button class="secondary" type="button" onclick="softReset()">Reset Printer</button>
+          </div>
+        </div>
+        <div id="printerDetail" class="muted" style="margin-top:8px;">Waiting for status...</div>
+      </div>
+
+      <div class="card">
+        <form id="printForm" onsubmit="handlePrint(event)">
+          <div id="dropZone" class="dropzone" onclick="document.getElementById('fileInput').click()">
+            <input id="fileInput" type="file" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
+            <div style="font-weight:600;">Tap or drop a PDF, JPG, or PNG here</div>
+            <div class="muted">Max 25 MB · Deleted immediately after spooling</div>
+            <div id="previewBox" class="preview-box hidden"></div>
+          </div>
+
+          <div class="section-title">Paper &amp; Color</div>
+          <div class="grid2">
+            <div>
+              <label for="pageSize">Paper Size</label>
+              <select id="pageSize">
+                <option value="A4" selected>A4</option>
+                <option value="A4.bl">A4 (Borderless)</option>
+                <option value="4x6">4" × 6" Photo</option>
+                <option value="4x6.bl">4" × 6" (Borderless)</option>
+                <option value="5x7in">5" × 7" Photo</option>
+                <option value="Letter">Letter</option>
+                <option value="A5">A5</option>
+                <option value="legal">Legal</option>
+              </select>
+            </div>
+            <div>
+              <label for="mediaType">Paper Type</label>
+              <select id="mediaType">
+                <option value="plain" selected>Plain Paper</option>
+                <option value="glossygold">Photo Paper Plus Glossy II</option>
+                <option value="glossypaper">Glossy Photo Paper</option>
+                <option value="matte">Matte Photo Paper</option>
+                <option value="highres">High Resolution Paper</option>
+              </select>
+            </div>
+            <div>
+              <label>Color Mode</label>
+              <div class="seg" id="colorSeg">
+                <button type="button" class="active" onclick="setSeg('colorMode', 'color', 'colorSeg', this)">Color</button>
+                <button type="button" onclick="setSeg('colorMode', 'bw', 'colorSeg', this)">B&amp;W</button>
+              </div>
+              <input type="hidden" id="colorMode" value="color" />
+            </div>
+            <div>
+              <label for="copies">Copies</label>
+              <input id="copies" type="number" min="1" max="20" value="1" required />
+            </div>
+          </div>
+
+          <div class="section-title">Pages &amp; Manual Duplex</div>
+          <div style="margin-bottom:10px;">
+            <label>Pages to Print (Two-Sided Helper)</label>
+            <div class="seg" id="pageSetSeg">
+              <button type="button" class="active" onclick="setPageSet('all', this)">All</button>
+              <button type="button" onclick="setPageSet('odd', this)">Odd (1,3,5)</button>
+              <button type="button" onclick="setPageSet('even', this)">Even (2,4,6)</button>
+            </div>
+            <input type="hidden" id="pageSet" value="all" />
+          </div>
+
+          <div class="grid2">
+            <div>
+              <label for="pageRanges">Page Range (optional)</label>
+              <input id="pageRanges" placeholder="e.g. 1-5, 8 (blank = all)" />
+            </div>
+            <div>
+              <label>Page Order</label>
+              <div class="seg" id="orderSeg">
+                <button type="button" class="active" onclick="setSeg('outputOrder', 'normal', 'orderSeg', this)">1 → N</button>
+                <button type="button" onclick="setSeg('outputOrder', 'reverse', 'orderSeg', this)">Reverse</button>
+              </div>
+              <input type="hidden" id="outputOrder" value="normal" />
+            </div>
+          </div>
+
+          <div id="duplexTip" class="tip hidden"></div>
+
+          <label class="check-row">
+            <input id="fitToPage" type="checkbox" checked />
+            <span>Fit to page (prevents edge clipping on PDFs &amp; photos)</span>
+          </label>
+
+          <button id="printBtn" class="primary" type="submit">Print Now</button>
+          <div id="printMsg" class="status-msg" style="color:#bae6fd;"></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="row-between" style="margin-bottom:8px;">
+          <strong>Recent Print Jobs</strong>
+          <span class="muted">Auto-updates every 2s</span>
+        </div>
+        <div id="jobsList" class="muted">No jobs yet.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let pollTimer = null;
+    let selectedFile = null;
+    let previewUrl = null;
+
+    function showLogin(show) {
+      document.getElementById('loginCard').classList.toggle('hidden', !show);
+      document.getElementById('appArea').classList.toggle('hidden', show);
+      document.getElementById('logoutBtn').classList.toggle('hidden', show);
+    }
+
+    function setSeg(hiddenId, val, segId, btn) {
+      document.getElementById(hiddenId).value = val;
+      document.querySelectorAll(`#${segId} button`).forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function setPageSet(val, btn) {
+      setSeg('pageSet', val, 'pageSetSeg', btn);
+      const tip = document.getElementById('duplexTip');
+      if (val === 'odd') {
+        tip.classList.remove('hidden');
+        tip.textContent = 'Step 1 (Odd): Prints 1, 3, 5... Keep the same file selected after printing, re-feed the stack into the rear tray, then choose Even.';
+      } else if (val === 'even') {
+        tip.classList.remove('hidden');
+        tip.textContent = 'Step 2 (Even): On the G2770 rear tray, place printed pages face-down (top edge in) and pick Reverse if page 1 came out at the bottom.';
+      } else {
+        tip.classList.add('hidden');
+      }
+    }
+
+    function setSelectedFile(file) {
+      selectedFile = file || null;
+      const box = document.getElementById('previewBox');
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+        previewUrl = null;
+      }
+      if (!selectedFile) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+      }
+      const sizeText = selectedFile.size >= 1048576
+        ? `${(selectedFile.size / 1048576).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(selectedFile.size / 1024))} KB`;
+      const isPdf = selectedFile.name.toLowerCase().endsWith('.pdf') || selectedFile.type === 'application/pdf';
+      let thumbHtml = '<div class="pdf-badge">PDF</div>';
+      if (!isPdf && selectedFile.type.startsWith('image/')) {
+        previewUrl = URL.createObjectURL(selectedFile);
+        thumbHtml = `<img src="${previewUrl}" alt="preview" />`;
+      }
+      box.innerHTML = `${thumbHtml}<div style="min-width:0;flex:1;">
+        <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(selectedFile.name)}</div>
+        <div class="muted">${sizeText}</div>
+      </div>`;
+      box.classList.remove('hidden');
+    }
+
+    const fileInput = document.getElementById('fileInput');
+    const dropZone = document.getElementById('dropZone');
+    fileInput.addEventListener('change', () => setSelectedFile(fileInput.files[0]));
+    dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+        fileInput.files = e.dataTransfer.files;
+        setSelectedFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    async function handleLogin(ev) {
+      ev.preventDefault();
+      const errEl = document.getElementById('loginError');
+      errEl.textContent = '';
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          username: document.getElementById('username').value,
+          password: document.getElementById('password').value,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        errEl.textContent = data.detail || 'Login failed';
+        return;
+      }
+      showLogin(false);
+      await refreshStatus();
+      startPolling();
+    }
+
+    async function logout() {
+      await fetch('/api/logout', {method: 'POST'});
+      if (pollTimer) clearInterval(pollTimer);
+      showLogin(true);
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function renderStatus(data) {
+      const p = data.printer || {};
+      document.getElementById('bridgeDot').className = 'dot ' + (p.online ? 'ok' : '');
+      document.getElementById('bridgeText').textContent = p.online ? `ESP32 Online` : 'ESP32 Offline';
+
+      document.getElementById('printerDot').className = 'dot ' + (p.printer_connected ? ((p.paper_empty || p.port_error) ? 'err' : (p.busy ? 'warn' : 'ok')) : '');
+      document.getElementById('printerText').textContent = !p.printer_connected
+        ? 'Printer Disconnected'
+        : (p.paper_empty ? 'Paper Empty' : (p.port_error ? 'Printer Error' : (p.busy ? 'Printing...' : `Printer Ready (${p.usb_vid_pid || 'USB'})`)));
+
+      const st = p.printer_state || {};
+      const bits = [];
+      if (p.device_id_str) bits.push(p.device_id_str);
+      if (st.state && st.state !== 'unknown') bits.push(`State: ${st.state}`);
+      if (st.detail) bits.push(`Detail: ${st.detail}`);
+      if (st.support_code) bits.push(`Code: ${st.support_code}`);
+      if (p.usb_debug) bits.push(`USB: ${p.usb_debug}`);
+      if (p.last_seen) {
+        const ageSec = Math.max(0, Math.round(Date.now() / 1000 - p.last_seen));
+        bits.push(`Last ping: ${ageSec}s ago`);
+      }
+      document.getElementById('printerDetail').textContent = bits.join(' | ') || 'Connect Shrike-Fi to Canon G2770 over USB';
+
+      const jobsEl = document.getElementById('jobsList');
+      const jobs = data.jobs || [];
+      if (!jobs.length) {
+        jobsEl.innerHTML = '<div class="muted">No jobs yet.</div>';
+        return;
+      }
+      jobsEl.innerHTML = jobs.map(j => {
+        const color = j.status === 'done' ? '#86efac' : (j.status === 'error' ? '#fca5a5' : '#fde68a');
+        const opts = [j.paper_size, j.color_mode === 'bw' ? 'B&W' : 'Color', `x${j.copies}`];
+        if (j.page_set && j.page_set !== 'all') opts.push(j.page_set);
+        if (j.page_ranges) opts.push(`p.${j.page_ranges}`);
+        if (j.output_order === 'reverse') opts.push('reverse');
+        const active = j.status === 'queued' || j.status === 'printing';
+        return `<div class="job">
+          <div style="min-width:0;flex:1;">
+            <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${escapeHtml(j.filename)}</strong> <span class="muted">(${escapeHtml(opts.join(' · '))})</span></div>
+            <div class="muted">${escapeHtml(j.detail || '')} · ${(j.bytes_sent || 0).toLocaleString()} bytes</div>
+          </div>
+          <div class="row">
+            ${active ? `<button class="danger" type="button" onclick="cancelJob('${escapeHtml(j.job_id)}')">Cancel</button>` : ''}
+            <span style="color:${color};font-weight:700;text-transform:uppercase;font-size:0.78rem;">${escapeHtml(j.status)}</span>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        if (res.status === 401) {
+          if (pollTimer) clearInterval(pollTimer);
+          showLogin(true);
+          return;
+        }
+        if (res.ok) {
+          showLogin(false);
+          renderStatus(await res.json());
+        }
+      } catch (e) {
+        document.getElementById('bridgeDot').className = 'dot';
+        document.getElementById('bridgeText').textContent = 'Server Offline';
+        document.getElementById('printerDot').className = 'dot';
+        document.getElementById('printerText').textContent = 'Printer Disconnected';
+      }
+    }
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(refreshStatus, 2000);
+    }
+
+    async function handlePrint(ev) {
+      ev.preventDefault();
+      const btn = document.getElementById('printBtn');
+      const msg = document.getElementById('printMsg');
+      if (!selectedFile) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = 'Select a PDF, JPG, or PNG file first.';
+        return;
+      }
+
+      btn.disabled = true;
+      msg.style.color = '#bae6fd';
+      msg.textContent = 'Uploading and spooling...';
+
+      const form = new FormData();
+      form.append('file', selectedFile);
+      form.append('page_size', document.getElementById('pageSize').value);
+      form.append('media_type', document.getElementById('mediaType').value);
+      form.append('color_mode', document.getElementById('colorMode').value);
+      form.append('copies', document.getElementById('copies').value);
+      form.append('page_set', document.getElementById('pageSet').value);
+      form.append('page_ranges', document.getElementById('pageRanges').value.trim());
+      form.append('output_order', document.getElementById('outputOrder').value);
+      form.append('fit_to_page', document.getElementById('fitToPage').checked ? 'true' : 'false');
+
+      try {
+        const res = await fetch('/api/print', {method: 'POST', body: form});
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          msg.style.color = '#fca5a5';
+          msg.textContent = data.detail || 'Upload failed';
+        } else {
+          msg.textContent = `Queued ${data.job.filename} (${data.job.page_set})`;
+          await refreshStatus();
+        }
+      } catch (e) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = 'Network error uploading file';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function cancelJob(jobId) {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {method: 'POST'});
+      await refreshStatus();
+    }
+
+    async function softReset() {
+      await fetch('/api/printer/reset', {method: 'POST'});
+      await refreshStatus();
+    }
+
+    refreshStatus().then(() => {
+      if (!document.getElementById('appArea').classList.contains('hidden')) startPolling();
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,468 @@
+package com.canonbridge.g2770.render
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import androidx.exifinterface.media.ExifInterface
+import com.canonbridge.g2770.engine.PageSelector
+import com.canonbridge.g2770.engine.PwgRasterEncoder
+import com.canonbridge.g2770.model.PrintOptions
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Low-memory banded renderer for PDF documents and camera images.
+ * Renders horizontal strips so even 600 DPI A4 pages keep Bitmap RAM under ~15 MB.
+ */
+object DocumentPrintPipeline {
+    private const val BAND_HEIGHT = 256
+
+    data class DocumentMetadata(
+        val displayName: String,
+        val isPdf: Boolean,
+        val pageCount: Int,
+        val fileSizeBytes: Long
+    )
+
+    data class EncodedJobFiles(
+        val combinedPwgFile: File,
+        val perPagePwgFiles: List<File>,
+        val renderedPageCount: Int
+    ) {
+        fun cleanup() {
+            runCatching { combinedPwgFile.delete() }
+            perPagePwgFiles.forEach { runCatching { it.delete() } }
+        }
+    }
+
+    suspend fun inspectDocument(context: Context, uri: Uri, displayName: String): DocumentMetadata =
+        withContext(Dispatchers.IO) {
+            val resolver = context.contentResolver
+            val mime = resolver.getType(uri).orEmpty()
+            val isPdf = mime == "application/pdf" || displayName.endsWith(".pdf", ignoreCase = true)
+            val sizeBytes = resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+
+            if (isPdf) {
+                val pfd = resolver.openFileDescriptor(uri, "r")
+                    ?: throw IllegalStateException("Cannot open PDF file")
+                pfd.use { fd ->
+                    PdfRenderer(fd).use { renderer ->
+                        DocumentMetadata(displayName, true, renderer.pageCount, sizeBytes)
+                    }
+                }
+            } else {
+                DocumentMetadata(displayName, false, 1, sizeBytes)
+            }
+        }
+
+    suspend fun renderPreviewBitmap(
+        context: Context,
+        uri: Uri,
+        isPdf: Boolean,
+        zeroBasedPage: Int,
+        maxEdgePx: Int = 960
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        if (isPdf) {
+            val pfd = resolver.openFileDescriptor(uri, "r") ?: return@withContext null
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    if (renderer.pageCount <= 0) return@withContext null
+                    val idx = zeroBasedPage.coerceIn(0, renderer.pageCount - 1)
+                    renderer.openPage(idx).use { page ->
+                        val scale = maxEdgePx.toFloat() / maxOf(page.width, page.height).coerceAtLeast(1)
+                        val w = Math.round(page.width * scale).coerceAtLeast(1)
+                        val h = Math.round(page.height * scale).coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp
+                    }
+                }
+            }
+        } else {
+            loadNormalizedImage(context, uri, maxEdgePx)
+        }
+    }
+
+    /**
+     * Generates a self-contained PWG-Raster test page (0 external files needed) to verify ink & USB.
+     */
+    suspend fun encodeDiagnosticTestPage(
+        context: Context,
+        options: PrintOptions
+    ): EncodedJobFiles = withContext(Dispatchers.IO) {
+        val dpi = options.quality.dpi
+        val (widthPx, heightPx) = options.paperSize.pixelSizeForDpi(dpi)
+        val combinedFile = File.createTempFile("canon_test_all_", ".pwg", context.cacheDir)
+        val singleFile = File.createTempFile("canon_test_p0_", ".pwg", context.cacheDir)
+
+        val bmp = Bitmap.createBitmap(widthPx, minOf(heightPx, 1800), Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bmp)
+            canvas.drawColor(Color.WHITE)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.color = Color.BLACK
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = (dpi / 30f)
+            canvas.drawRect(60f, 60f, widthPx - 60f, bmp.height - 60f, paint)
+
+            paint.style = Paint.Style.FILL
+            paint.textSize = dpi * 0.28f
+            canvas.drawText("Canon PIXMA G2770 Native Print Test", 110f, dpi * 0.65f, paint)
+            paint.textSize = dpi * 0.17f
+            canvas.drawText("Paper: ${options.paperSize.label} | ${dpi} DPI | ${options.colorMode.label}", 110f, dpi * 1.05f, paint)
+
+            // Cyan, Magenta, Yellow, Black ink purge blocks
+            val barTop = dpi * 1.4f
+            val barH = dpi * 0.45f
+            val barW = (widthPx - 260f) / 4f
+            val bars = intArrayOf(Color.CYAN, Color.MAGENTA, Color.YELLOW, Color.BLACK)
+            bars.forEachIndexed { idx, col ->
+                paint.color = col
+                val left = 110f + idx * (barW + 15f)
+                canvas.drawRect(left, barTop, left + barW, barTop + barH, paint)
+            }
+
+            writeBitmapAsSinglePwg(bmp, widthPx, heightPx, singleFile, combinedFile, options, dpi)
+        } finally {
+            bmp.recycle()
+        }
+        EncodedJobFiles(combinedFile, listOf(singleFile), 1)
+    }
+
+    suspend fun encodeDocumentToPwg(
+        context: Context,
+        uri: Uri,
+        isPdf: Boolean,
+        options: PrintOptions,
+        cancelFlag: AtomicBoolean,
+        onStatus: (String) -> Unit
+    ): EncodedJobFiles = withContext(Dispatchers.IO) {
+        val dpi = options.quality.dpi
+        val (targetW, targetH) = options.paperSize.pixelSizeForDpi(dpi)
+        val combinedFile = File.createTempFile("canon_job_", ".pwg", context.cacheDir)
+        val pageFiles = mutableListOf<File>()
+
+        try {
+            if (isPdf) {
+                val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw IllegalStateException("Cannot open PDF file")
+                pfd.use { fd ->
+                    PdfRenderer(fd).use { renderer ->
+                        val pages = PageSelector.selectZeroBasedPages(
+                            totalPages = renderer.pageCount,
+                            rangeSpec = options.pageRanges,
+                            pageSet = options.pageSet,
+                            pageOrder = options.pageOrder
+                        )
+                        if (pages.isEmpty()) {
+                            throw IllegalArgumentException("No pages matched your Odd/Even/Range selection")
+                        }
+                        BufferedOutputStream(FileOutputStream(combinedFile), 65536).use { combinedOut ->
+                            combinedOut.write(PwgRasterEncoder.MAGIC_BYTES)
+                            pages.forEachIndexed { orderIdx, pageIdx ->
+                                if (cancelFlag.get()) throw IllegalStateException("Canceled")
+                                onStatus("Rendering page ${orderIdx + 1}/${pages.size} (${dpi} DPI)...")
+                                val pFile = File.createTempFile("canon_p${orderIdx}_", ".pwg", context.cacheDir)
+                                pageFiles.add(pFile)
+                                renderer.openPage(pageIdx).use { page ->
+                                    renderPdfPageBanded(
+                                        page = page,
+                                        targetW = targetW,
+                                        targetH = targetH,
+                                        dpi = dpi,
+                                        options = options,
+                                        pageFile = pFile,
+                                        combinedOut = combinedOut,
+                                        cancelFlag = cancelFlag
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                onStatus("Preparing image (${dpi} DPI)...")
+                val pFile = File.createTempFile("canon_img_", ".pwg", context.cacheDir)
+                pageFiles.add(pFile)
+                val maxEdge = maxOf(targetW, targetH)
+                val bmp = loadNormalizedImage(context, uri, maxEdge)
+                    ?: throw IllegalStateException("Could not decode image")
+                try {
+                    BufferedOutputStream(FileOutputStream(combinedFile), 65536).use { combinedOut ->
+                        combinedOut.write(PwgRasterEncoder.MAGIC_BYTES)
+                        BufferedOutputStream(FileOutputStream(pFile), 65536).use { pageOut ->
+                            writeScaledBitmapBanded(
+                                srcBmp = bmp,
+                                targetW = targetW,
+                                targetH = targetH,
+                                dpi = dpi,
+                                options = options,
+                                pageOut = pageOut,
+                                combinedOut = combinedOut,
+                                cancelFlag = cancelFlag
+                            )
+                        }
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            EncodedJobFiles(combinedFile, pageFiles, pageFiles.size)
+        } catch (t: Throwable) {
+            runCatching { combinedFile.delete() }
+            pageFiles.forEach { runCatching { it.delete() } }
+            throw t
+        }
+    }
+
+    private fun renderPdfPageBanded(
+        page: PdfRenderer.Page,
+        targetW: Int,
+        targetH: Int,
+        dpi: Int,
+        options: PrintOptions,
+        pageFile: File,
+        combinedOut: BufferedOutputStream,
+        cancelFlag: AtomicBoolean
+    ) {
+        val pageW = page.width.toFloat().coerceAtLeast(1f)
+        val pageH = page.height.toFloat().coerceAtLeast(1f)
+        val scale = if (options.fitToPage) {
+            minOf(targetW / pageW, targetH / pageH)
+        } else {
+            maxOf(targetW / pageW, targetH / pageH)
+        }
+        val drawW = pageW * scale
+        val drawH = pageH * scale
+        val dx = (targetW - drawW) / 2f
+        val dy = (targetH - drawH) / 2f
+
+        val stripBmp = Bitmap.createBitmap(targetW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
+        val argbRow = IntArray(targetW)
+        val encRow = ByteArray(targetW * if (options.colorMode.id == "bw") 1 else 3)
+
+        BufferedOutputStream(FileOutputStream(pageFile), 65536).use { pageOut ->
+            val singleWriter = PwgRasterEncoder.PageStreamWriter(
+                out = pageOut,
+                widthPx = targetW,
+                heightPx = targetH,
+                colorMode = options.colorMode,
+                writeMagic = true,
+                dpi = dpi,
+                paperSize = options.paperSize,
+                mediaTypeId = options.mediaType.id,
+                copies = options.copies
+            )
+            val combinedWriter = PwgRasterEncoder.PageStreamWriter(
+                out = combinedOut,
+                widthPx = targetW,
+                heightPx = targetH,
+                colorMode = options.colorMode,
+                writeMagic = false,
+                dpi = dpi,
+                paperSize = options.paperSize,
+                mediaTypeId = options.mediaType.id,
+                copies = options.copies
+            )
+
+            try {
+                var y = 0
+                val matrix = Matrix()
+                while (y < targetH) {
+                    if (cancelFlag.get()) throw IllegalStateException("Canceled")
+                    val bandH = minOf(BAND_HEIGHT, targetH - y)
+                    stripBmp.eraseColor(Color.WHITE)
+                    matrix.reset()
+                    matrix.postScale(scale, scale)
+                    matrix.postTranslate(dx, dy - y)
+                    page.render(stripBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                    for (row in 0 until bandH) {
+                        stripBmp.getPixels(argbRow, 0, targetW, 0, row, targetW, 1)
+                        singleWriter.writeArgbRow(argbRow, encRow)
+                        combinedWriter.writeArgbRow(argbRow, encRow)
+                    }
+                    y += bandH
+                }
+                singleWriter.finish()
+                combinedWriter.finish()
+            } finally {
+                stripBmp.recycle()
+            }
+        }
+    }
+
+    private fun writeScaledBitmapBanded(
+        srcBmp: Bitmap,
+        targetW: Int,
+        targetH: Int,
+        dpi: Int,
+        options: PrintOptions,
+        pageOut: BufferedOutputStream,
+        combinedOut: BufferedOutputStream,
+        cancelFlag: AtomicBoolean
+    ) {
+        val sw = srcBmp.width.toFloat().coerceAtLeast(1f)
+        val sh = srcBmp.height.toFloat().coerceAtLeast(1f)
+        // Auto-match orientation for photos when beneficial
+        val shouldRotateForPaper = ((sw > sh) != (targetW > targetH))
+        val effectiveW = if (shouldRotateForPaper) sh else sw
+        val effectiveH = if (shouldRotateForPaper) sw else sh
+
+        val scale = if (options.fitToPage) {
+            minOf(targetW / effectiveW, targetH / effectiveH)
+        } else {
+            maxOf(targetW / effectiveW, targetH / effectiveH)
+        }
+
+        val stripBmp = Bitmap.createBitmap(targetW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(stripBmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val matrix = Matrix()
+        val argbRow = IntArray(targetW)
+        val encRow = ByteArray(targetW * if (options.colorMode.id == "bw") 1 else 3)
+
+        val singleWriter = PwgRasterEncoder.PageStreamWriter(
+            out = pageOut,
+            widthPx = targetW,
+            heightPx = targetH,
+            colorMode = options.colorMode,
+            writeMagic = true,
+            dpi = dpi,
+            paperSize = options.paperSize,
+            mediaTypeId = options.mediaType.id,
+            copies = options.copies
+        )
+        val combinedWriter = PwgRasterEncoder.PageStreamWriter(
+            out = combinedOut,
+            widthPx = targetW,
+            heightPx = targetH,
+            colorMode = options.colorMode,
+            writeMagic = false,
+            dpi = dpi,
+            paperSize = options.paperSize,
+            mediaTypeId = options.mediaType.id,
+            copies = options.copies
+        )
+
+        try {
+            var y = 0
+            while (y < targetH) {
+                if (cancelFlag.get()) throw IllegalStateException("Canceled")
+                val bandH = minOf(BAND_HEIGHT, targetH - y)
+                canvas.drawColor(Color.WHITE)
+
+                matrix.reset()
+                matrix.postTranslate(-sw / 2f, -sh / 2f)
+                if (shouldRotateForPaper) {
+                    matrix.postRotate(90f)
+                }
+                matrix.postScale(scale, scale)
+                matrix.postTranslate(targetW / 2f, (targetH / 2f) - y)
+                canvas.drawBitmap(srcBmp, matrix, paint)
+
+                for (row in 0 until bandH) {
+                    stripBmp.getPixels(argbRow, 0, targetW, 0, row, targetW, 1)
+                    singleWriter.writeArgbRow(argbRow, encRow)
+                    combinedWriter.writeArgbRow(argbRow, encRow)
+                }
+                y += bandH
+            }
+            singleWriter.finish()
+            combinedWriter.finish()
+        } finally {
+            stripBmp.recycle()
+        }
+    }
+
+    private fun writeBitmapAsSinglePwg(
+        srcBmp: Bitmap,
+        widthPx: Int,
+        heightPx: Int,
+        singleFile: File,
+        combinedFile: File,
+        options: PrintOptions,
+        dpi: Int
+    ) {
+        val argbRow = IntArray(widthPx)
+        val encRow = ByteArray(widthPx * if (options.colorMode.id == "bw") 1 else 3)
+        val whiteRow = IntArray(widthPx) { Color.WHITE }
+
+        BufferedOutputStream(FileOutputStream(combinedFile), 65536).use { combinedOut ->
+            combinedOut.write(PwgRasterEncoder.MAGIC_BYTES)
+            BufferedOutputStream(FileOutputStream(singleFile), 65536).use { pageOut ->
+                val sw = PwgRasterEncoder.PageStreamWriter(
+                    pageOut, widthPx, heightPx, options.colorMode, true, dpi, options.paperSize, options.mediaType.id, 1
+                )
+                val cw = PwgRasterEncoder.PageStreamWriter(
+                    combinedOut, widthPx, heightPx, options.colorMode, false, dpi, options.paperSize, options.mediaType.id, 1
+                )
+                for (y in 0 until heightPx) {
+                    if (y < srcBmp.height) {
+                        srcBmp.getPixels(argbRow, 0, widthPx, 0, y, widthPx, 1)
+                        sw.writeArgbRow(argbRow, encRow)
+                        cw.writeArgbRow(argbRow, encRow)
+                    } else {
+                        sw.writeArgbRow(whiteRow, encRow)
+                        cw.writeArgbRow(whiteRow, encRow)
+                    }
+                }
+                sw.finish()
+                cw.finish()
+            }
+        }
+    }
+
+    private fun loadNormalizedImage(context: Context, uri: Uri, maxEdgePx: Int): Bitmap? {
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (maxDim / sample > maxEdgePx * 2) {
+            sample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        val orientation = resolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            else -> return decoded
+        }
+
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated != decoded) decoded.recycle()
+        return rotated
+    }
+}

@@ -1,0 +1,363 @@
+import asyncio
+import base64
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import logging
+from pathlib import Path
+import time
+from typing import Deque, Dict, Optional
+import uuid
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from .bridge_hub import BridgeHub, PrintJobRecord
+from .config import load_settings
+from .cups_client import (
+    ALLOWED_COLOR_MODES,
+    ALLOWED_MEDIA_TYPES,
+    ALLOWED_OUTPUT_ORDERS,
+    ALLOWED_PAGE_SETS,
+    ALLOWED_PAGE_SIZES,
+    cancel_cups_job,
+    optimize_image_for_print,
+    submit_cups_job,
+    validate_print_options,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("canon_bridge.app")
+
+SETTINGS = load_settings()
+HUB = BridgeHub(
+    device_tokens=SETTINGS.device_tokens,
+    socket_path=SETTINGS.socket_path,
+    chunk_size=SETTINGS.chunk_size,
+    window_size=SETTINGS.window_size,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+SESSION_COOKIE_NAME = "canon_bridge_session"
+
+# In-memory sliding window rate limiters per client IP
+_rate_buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+
+def _check_rate_limit(key: str, limit_per_min: int) -> None:
+    now = time.time()
+    q = _rate_buckets[key]
+    while q and (now - q[0]) > 60.0:
+        q.popleft()
+    if len(q) >= limit_per_min:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded; wait a minute")
+    q.append(now)
+
+
+def _sign_session(username: str, ttl_seconds: int = 86400 * 7) -> str:
+    exp = int(time.time()) + ttl_seconds
+    payload = f"{username}|{exp}".encode("utf-8")
+    sig = hmac.new(SETTINGS.session_secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(payload).decode("ascii") + "." + base64.urlsafe_b64encode(sig).decode("ascii")
+
+
+def _verify_session(token: str) -> Optional[str]:
+    if not token or "." not in token:
+        return None
+    p_b64, s_b64 = token.split(".", 1)
+    try:
+        payload = base64.urlsafe_b64decode(p_b64.encode("ascii"))
+        sig = base64.urlsafe_b64decode(s_b64.encode("ascii"))
+    except Exception:
+        return None
+    expected_sig = hmac.new(SETTINGS.session_secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        username, exp_str = payload.decode("utf-8").split("|", 1)
+        if int(exp_str) < int(time.time()):
+            return None
+        return username
+    except Exception:
+        return None
+
+
+def require_auth(request: Request) -> str:
+    # 1. Optional Bearer API token for mobile apps / CLI clients
+    auth_hdr = request.headers.get("authorization", "")
+    if SETTINGS.api_bearer_token and auth_hdr.startswith("Bearer "):
+        token = auth_hdr[7:].strip()
+        if hmac.compare_digest(token, SETTINGS.api_bearer_token):
+            return "api-token"
+
+    # 2. Signed HttpOnly cookie for browser UI
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "")
+    user = _verify_session(cookie_val)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
+
+
+def _validate_magic_bytes(filename: str, head: bytes) -> str:
+    ext = Path(filename).suffix.lower()
+    if head.startswith(b"\xff\xd8\xff") and ext in (".jpg", ".jpeg"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n") and ext == ".png":
+        return ".png"
+    if head.startswith(b"%PDF-") and ext == ".pdf":
+        return ".pdf"
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported file type. Upload a valid JPG, PNG, or PDF file.",
+    )
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    SETTINGS.upload_dir.mkdir(parents=True, exist_ok=True)
+    if SETTINGS.web_password == "changeme":
+        logger.warning("WEB_PASSWORD is set to default 'changeme'; override it in production!")
+    await HUB.start_unix_server()
+    try:
+        yield
+    finally:
+        await HUB.stop_unix_server()
+
+
+app = FastAPI(title="Canon G2770 WiFi Print Bridge", lifespan=lifespan)
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/login")
+async def api_login(body: LoginRequest, request: Request, response: Response):
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"login:{client_ip}", SETTINGS.rate_limit_login_per_min)
+
+    user_ok = hmac.compare_digest(body.username, SETTINGS.web_username)
+    pass_ok = hmac.compare_digest(body.password, SETTINGS.web_password)
+    if not (user_ok and pass_ok):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = _sign_session(body.username)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=SETTINGS.https_cookies,
+        max_age=86400 * 7,
+    )
+    return {"ok": True, "username": body.username}
+
+
+@app.post("/api/logout")
+async def api_logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE_NAME)
+    return {"ok": True}
+
+
+@app.get("/api/status")
+async def api_status(user: str = Depends(require_auth)):
+    return {
+        "username": user,
+        "print_mode": SETTINGS.print_mode,
+        "printer": HUB.get_device_status("device1"),
+        "jobs": HUB.list_jobs(),
+        "options": {
+            "page_sizes": sorted(ALLOWED_PAGE_SIZES),
+            "media_types": sorted(ALLOWED_MEDIA_TYPES),
+            "color_modes": sorted(ALLOWED_COLOR_MODES),
+            "page_sets": sorted(ALLOWED_PAGE_SETS),
+            "output_orders": sorted(ALLOWED_OUTPUT_ORDERS),
+        },
+    }
+
+
+@app.get("/api/jobs")
+async def api_jobs(_user: str = Depends(require_auth)):
+    return {"jobs": HUB.list_jobs()}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_job(job_id: str, _user: str = Depends(require_auth)):
+    rec = await HUB.cancel_job(job_id, device_id="device1")
+    if not rec:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if SETTINGS.print_mode == "cups" and rec.cups_job_id:
+        await asyncio.to_thread(cancel_cups_job, rec.cups_job_id)
+    return {"ok": True, "job": rec.to_dict()}
+
+
+@app.post("/api/printer/reset")
+async def api_printer_reset(_user: str = Depends(require_auth)):
+    ok = await HUB.send_soft_reset("device1")
+    if not ok:
+        raise HTTPException(status_code=503, detail="Bridge device1 is offline")
+    return {"ok": True}
+
+
+@app.post("/api/print")
+async def api_print(
+    request: Request,
+    file: UploadFile = File(...),
+    page_size: str = Form("A4"),
+    media_type: str = Form("plain"),
+    color_mode: str = Form("color"),
+    copies: int = Form(1),
+    page_set: str = Form("all"),
+    page_ranges: str = Form(""),
+    output_order: str = Form("normal"),
+    fit_to_page: bool = Form(True),
+    _user: str = Depends(require_auth),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"upload:{client_ip}", SETTINGS.rate_limit_uploads_per_min)
+
+    try:
+        (
+            page_size,
+            media_type,
+            color_mode,
+            copies,
+            page_set,
+            page_ranges,
+            output_order,
+            fit_to_page,
+        ) = validate_print_options(
+            page_size,
+            media_type,
+            color_mode,
+            copies,
+            page_set,
+            page_ranges,
+            output_order,
+            fit_to_page,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    orig_name = Path(file.filename or "upload").name
+    job_id = f"job-{uuid.uuid4().hex[:10]}"
+    temp_path: Optional[Path] = None
+
+    try:
+        head = await file.read(16)
+        if not head:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        ext = _validate_magic_bytes(orig_name, head)
+
+        SETTINGS.upload_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = SETTINGS.upload_dir / f"{job_id}{ext}"
+
+        total_bytes = len(head)
+        with temp_path.open("wb") as out:
+            out.write(head)
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > SETTINGS.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds max size of {SETTINGS.max_upload_bytes // (1024 * 1024)} MB",
+                    )
+                out.write(chunk)
+
+        rec = PrintJobRecord(
+            job_id=job_id,
+            filename=orig_name[:80],
+            paper_size=page_size,
+            media_type=media_type,
+            color_mode=color_mode,
+            copies=copies,
+            page_set=page_set,
+            page_ranges=page_ranges,
+            output_order=output_order,
+            fit_to_page=fit_to_page,
+            status="queued",
+            detail="Submitting to CUPS",
+        )
+        HUB.register_job(rec)
+
+        if SETTINGS.print_mode == "direct_raw":
+            # Development/simulation mode: stream file bytes directly without CUPS
+            async def _run_direct_raw(path: Path) -> None:
+                async def file_iter():
+                    with path.open("rb") as f:
+                        while True:
+                            buf = f.read(SETTINGS.chunk_size)
+                            if not buf:
+                                break
+                            yield buf
+
+                try:
+                    await HUB.stream_raw_bytes("device1", job_id, file_iter())
+                except Exception as exc:
+                    logger.exception("direct_raw job %s failed: %s", job_id, exc)
+                    HUB.update_job(job_id, status="error", detail=str(exc))
+                finally:
+                    try:
+                        if path.exists():
+                            path.unlink()
+                    except OSError:
+                        pass
+
+            asyncio.create_task(_run_direct_raw(temp_path))
+        else:
+            if ext in (".jpg", ".png"):
+                await asyncio.to_thread(optimize_image_for_print, temp_path, page_size)
+            cups_job_id = await asyncio.to_thread(
+                submit_cups_job,
+                SETTINGS.cups_printer_name,
+                temp_path,
+                orig_name,
+                job_id,
+                page_size,
+                media_type,
+                color_mode,
+                copies,
+                page_set,
+                page_ranges,
+                output_order,
+                fit_to_page,
+            )
+            HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
+
+        return JSONResponse({"ok": True, "job": rec.to_dict()})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        HUB.update_job(job_id, status="error", detail=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        if SETTINGS.print_mode != "direct_raw" and temp_path and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
+@app.websocket("/ws/device")
+async def device_ws(websocket: WebSocket):
+    await HUB.handle_device_websocket(websocket)

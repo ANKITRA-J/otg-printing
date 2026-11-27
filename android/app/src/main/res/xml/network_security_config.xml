@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Permit ws:// and http:// to local LAN / Docker bridge servers while keeping HTTPS default for cloud -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

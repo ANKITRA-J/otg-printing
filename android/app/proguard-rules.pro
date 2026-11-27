@@ -1,0 +1,4 @@
+-keepattributes *Annotation*
+-keep class com.canonbridge.g2770.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

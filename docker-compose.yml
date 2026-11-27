@@ -1,0 +1,36 @@
+services:
+  bridge:
+    build: .
+    container_name: canon-g2770-bridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+      - "631:631"
+    volumes:
+      - cups_spool:/var/spool/cups
+
+  # Enable Caddy for automatic HTTPS when deploying on a public cloud VM with a domain:
+  # docker compose --profile cloud up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: canon-g2770-caddy
+    profiles: ["cloud"]
+    restart: unless-stopped
+    depends_on:
+      - bridge
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  cups_spool:
+  caddy_data:
+  caddy_config:

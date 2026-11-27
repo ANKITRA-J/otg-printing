@@ -1,0 +1,12 @@
+{$BRIDGE_DOMAIN:localhost} {
+    request_body {
+        max_size 30MB
+    }
+
+    @ipp {
+        path /printers/* /ipp/* /classes/*
+    }
+    reverse_proxy @ipp bridge:631
+
+    reverse_proxy bridge:8080
+}

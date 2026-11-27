@@ -1,0 +1,65 @@
+package com.canonbridge.g2770.engine
+
+import com.canonbridge.g2770.model.ColorMode
+import com.canonbridge.g2770.model.MediaType
+import com.canonbridge.g2770.model.PaperSize
+import com.canonbridge.g2770.model.PrintOptions
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProtocolTest {
+    @Test
+    fun `ipp request and response roundtrip extracts state and formats`() {
+        val req = IppProtocol.encodeGetPrinterAttributesRequest()
+        assertEquals(2, req[0].toInt())
+        assertEquals(0, req[1].toInt())
+        assertEquals(0x00, req[2].toInt())
+        assertEquals(0x0B, req[3].toInt())
+
+        // Synthesize minimal IPP Get-Printer-Attributes OK response
+        val resp = ByteArrayOutputStream()
+        resp.write(byteArrayOf(2, 0, 0, 0, 0, 0, 0, 1))
+        resp.write(0x04) // printer-attributes-tag
+        fun writeStr(tag: Int, name: String, v: String) {
+            val nb = name.toByteArray(StandardCharsets.UTF_8)
+            val vb = v.toByteArray(StandardCharsets.UTF_8)
+            resp.write(tag)
+            resp.write(byteArrayOf(0, nb.size.toByte()))
+            resp.write(nb)
+            resp.write(byteArrayOf(0, vb.size.toByte()))
+            resp.write(vb)
+        }
+        writeStr(0x41, "printer-make-and-model", "Canon G2070 series")
+        writeStr(0x49, "document-format-supported", "image/pwg-raster")
+        writeStr(0x49, "", "image/jpeg")
+        resp.write(0x03) // end-of-attributes
+
+        val parsed = IppProtocol.parseResponse(resp.toByteArray())
+        assertTrue(parsed.isOk)
+        assertEquals("Canon G2070 series", parsed.firstString("printer-make-and-model"))
+        assertEquals(listOf("image/pwg-raster", "image/jpeg"), parsed.stringList("document-format-supported"))
+    }
+
+    @Test
+    fun `canon ivec xml matches canon cnijfilter2 schema`() {
+        val opts = PrintOptions(
+            paperSize = PaperSize.PHOTO_4X6_BORDERLESS,
+            mediaType = MediaType.GLOSSY_GOLD,
+            colorMode = ColorMode.BW
+        )
+        val cfg = String(CanonIvecProtocol.setConfiguration("00000001", opts), StandardCharsets.UTF_8)
+        assertTrue(cfg.contains("<ivec:papersize>na_index-4x6_4x6in</ivec:papersize>"))
+        assertTrue(cfg.contains("<ivec:papertype>custom-media-type-canon-3</ivec:papertype>"))
+        assertTrue(cfg.contains("<ivec:borderlessprint>ON</ivec:borderlessprint>"))
+        assertTrue(cfg.contains("<ivec:printcolormode>monochrome</ivec:printcolormode>"))
+
+        val xml = """<?xml version="1.0" encoding="utf-8"?><cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/"><ivec:contents><ivec:operation>Status</ivec:operation><ivec:param_set><ivec:operation_state>stopped</ivec:operation_state><ivec:detail>media_empty</ivec:detail><ivec:supportCode>1000</ivec:supportCode></ivec:param_set></ivec:contents></cmd>"""
+        val st = CanonIvecProtocol.parseStatusXml(xml.toByteArray(StandardCharsets.UTF_8))
+        assertEquals("stopped", st.operationState)
+        assertEquals("media_empty", st.detail)
+        assertEquals("1000", st.supportCode)
+    }
+}

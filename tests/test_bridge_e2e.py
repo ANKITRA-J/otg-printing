@@ -1,0 +1,588 @@
+import asyncio
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from PIL import Image
+import pytest
+import uvicorn
+import websockets
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKEND_BIN = ROOT / "cups-backend" / "esp32bridge"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture()
+def bridge_server(tmp_path, monkeypatch):
+    # macOS AF_UNIX paths are limited to 104 bytes, so keep the socket under /tmp.
+    sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="cb_")
+    sock_path = Path(sock_dir.name) / "b.sock"
+    upload_dir = tmp_path / "uploads"
+    port = _free_port()
+
+    monkeypatch.setenv("BRIDGE_HOST", "127.0.0.1")
+    monkeypatch.setenv("BRIDGE_PORT", str(port))
+    monkeypatch.setenv("BRIDGE_SOCKET_PATH", str(sock_path))
+    monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("BRIDGE_PRINT_MODE", "direct_raw")
+    monkeypatch.setenv("WEB_USERNAME", "admin")
+    monkeypatch.setenv("WEB_PASSWORD", "test-secret-pw")
+    monkeypatch.setenv("SESSION_SECRET", "0123456789abcdef" * 4)
+    monkeypatch.setenv("DEVICE_TOKENS", "device1:dev-secret-123")
+    monkeypatch.setenv("API_BEARER_TOKEN", "api-bearer-xyz")
+    monkeypatch.setenv("MAX_UPLOAD_BYTES", str(512 * 1024))
+    monkeypatch.setenv("BRIDGE_CHUNK_SIZE", "16384")
+    monkeypatch.setenv("BRIDGE_WINDOW_SIZE", "4")
+
+    # Reload server modules cleanly with test environment
+    for mod in list(sys.modules):
+        if mod == "server" or mod.startswith("server."):
+            del sys.modules[mod]
+
+    from server.app import app  # noqa: WPS433
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    # Wait until HTTP & Unix socket are up
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if not thread.is_alive():
+            raise RuntimeError("Test server thread exited unexpectedly")
+        if sock_path.exists():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                pass
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("Test server failed to start")
+
+    try:
+        yield {
+            "base_url": f"http://127.0.0.1:{port}",
+            "ws_url": f"ws://127.0.0.1:{port}/ws/device",
+            "sock_path": sock_path,
+            "upload_dir": upload_dir,
+        }
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock_dir.cleanup()
+
+
+def _make_test_jpeg() -> bytes:
+    img = Image.new("RGB", (120, 80), color=(20, 140, 220))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def test_duplex_and_page_range_validation():
+    from server.cups_client import validate_print_options
+
+    opts = validate_print_options(
+        "A4", "plain", "bw", 2, page_set="odd", page_ranges=" 1-5, 8 ", output_order="reverse", fit_to_page=True
+    )
+    assert opts == ("A4", "plain", "bw", 2, "odd", "1-5,8", "reverse", True)
+
+    with pytest.raises(ValueError):
+        validate_print_options("A4", "plain", "color", 1, page_set="invalid")
+    with pytest.raises(ValueError):
+        validate_print_options("A4", "plain", "color", 1, page_ranges="1-5;rm -rf")
+    with pytest.raises(ValueError):
+        validate_print_options("A4", "plain", "color", 1, output_order="sideways")
+
+
+def test_optimize_image_for_print(tmp_path):
+    from server.cups_client import optimize_image_for_print
+
+    # Small image stays untouched
+    small = tmp_path / "small.jpg"
+    Image.new("RGB", (800, 600), color=(10, 20, 30)).save(small, format="JPEG")
+    assert optimize_image_for_print(small, "4x6") is False
+
+    # Oversized 5000x3750 image for 4x6 gets downscaled to <= 3600px long edge
+    large = tmp_path / "large.jpg"
+    Image.new("RGB", (5000, 3750), color=(200, 100, 50)).save(large, format="JPEG")
+    assert optimize_image_for_print(large, "4x6") is True
+    with Image.open(large) as resized:
+        assert max(resized.size) == 3600
+        assert resized.size == (3600, 2700)
+
+    # EXIF orientation tag (6 = 90 deg CW rotate) gets transposed upright
+    rotated = tmp_path / "exif.jpg"
+    img = Image.new("RGB", (1000, 500), color=(1, 2, 3))
+    exif = img.getexif()
+    exif[274] = 6
+    img.save(rotated, format="JPEG", exif=exif)
+    assert optimize_image_for_print(rotated, "A4") is True
+    with Image.open(rotated) as fixed:
+        assert fixed.size == (500, 1000)
+
+
+def test_ivec_xml_parser():
+    from server.protocol import parse_ivec_status
+
+    sample = (
+        b"<cmd xmlns:ivec='http://www.canon.com/ns/cmd/2008/07/common/'>"
+        b"<contents><status>stopped</status><statusDetail>media_empty</statusDetail>"
+        b"<supportCode>1000</supportCode></contents></cmd>"
+    )
+    parsed = parse_ivec_status(sample)
+    assert parsed["state"] == "stopped"
+    assert parsed["detail"] == "media_empty"
+    assert parsed["support_code"] == "1000"
+
+
+def test_cups_backend_discovery_and_offline_retry(tmp_path):
+    # 0 args -> discovery output
+    disc = subprocess.run([str(BACKEND_BIN)], capture_output=True, text=True, check=False)
+    assert disc.returncode == 0
+    assert "esp32bridge://device1" in disc.stdout
+
+    # Offline daemon -> CUPS_BACKEND_RETRY (6)
+    env = os.environ.copy()
+    env["BRIDGE_SOCKET_PATH"] = str(tmp_path / "missing.sock")
+    env["DEVICE_URI"] = "esp32bridge://device1"
+    job = subprocess.run(
+        [str(BACKEND_BIN), "42", "lp", "test.pdf", "1", ""],
+        input=b"dummy",
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert job.returncode == 6
+
+
+def test_auth_validation_and_cleanup(bridge_server):
+    import httpx
+
+    base = bridge_server["base_url"]
+    with httpx.Client(base_url=base) as client:
+        assert client.get("/healthz").json() == {"ok": True}
+        assert client.get("/api/status").status_code == 401
+
+        bad_login = client.post("/api/login", json={"username": "admin", "password": "wrong"})
+        assert bad_login.status_code == 401
+
+        good_login = client.post("/api/login", json={"username": "admin", "password": "test-secret-pw"})
+        assert good_login.status_code == 200
+        assert client.get("/api/status").status_code == 200
+
+        # Reject spoofed extension / bad magic bytes
+        bad_file = client.post(
+            "/api/print",
+            files={"file": ("evil.jpg", b"not-a-jpeg-header", "image/jpeg")},
+        )
+        assert bad_file.status_code == 400
+
+        # Reject oversized file (> 512 KB in test env)
+        big_pdf = b"%PDF-1.4\n" + (b"0" * (600 * 1024))
+        too_big = client.post(
+            "/api/print",
+            files={"file": ("big.pdf", big_pdf, "application/pdf")},
+        )
+        assert too_big.status_code == 413
+
+    # Bearer token auth check
+    with httpx.Client(base_url=base, headers={"Authorization": "Bearer api-bearer-xyz"}) as api_client:
+        assert api_client.get("/api/status").status_code == 200
+
+
+def test_ws_bad_device_token_rejected(bridge_server):
+    async def run():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(json.dumps({"type": "hello", "device_id": "device1", "token": "wrong"}))
+            err = json.loads(await ws.recv())
+            assert err["type"] == "error"
+            assert err["code"] == "auth_failed"
+
+    asyncio.run(run())
+
+
+def test_end_to_end_cups_backend_and_flow_control(bridge_server, tmp_path):
+    import httpx
+
+    payload = os.urandom(128 * 1024) + b"CANON_END_MARKER"
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    sample_file = tmp_path / "captured_job.bin"
+    sample_file.write_bytes(payload)
+
+    received_chunks = []
+    max_unacked_observed = 0
+
+    async def run_test():
+        nonlocal max_unacked_observed
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "device1",
+                        "token": "dev-secret-123",
+                        "fw_version": "1.0.0-test",
+                    }
+                )
+            )
+            hello_ack = json.loads(await ws.recv())
+            assert hello_ack == {"type": "hello_ack", "device_id": "device1"}
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "status",
+                        "printer_connected": True,
+                        "usb_vid_pid": "04a9:18d0",
+                        "device_id_str": "MFG:Canon;MDL:G2070 series;",
+                    }
+                )
+            )
+            await ws.send(b"<ivec><status>idle</status></ivec>")
+
+            # Run real CUPS backend executable in subprocess streaming sample_file via Unix socket
+            env = os.environ.copy()
+            env["BRIDGE_SOCKET_PATH"] = str(bridge_server["sock_path"])
+            env["DEVICE_URI"] = "esp32bridge://device1"
+
+            proc = await asyncio.create_subprocess_exec(
+                str(BACKEND_BIN),
+                "99",
+                "aayush",
+                "photo.jpg",
+                "1",
+                "PageSize=A4",
+                str(sample_file),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            seq = 0
+            active_job = None
+            pending_acks = []
+            while True:
+                msg = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(msg, bytes):
+                    assert active_job is not None
+                    assert len(msg) <= 16384
+                    received_chunks.append(msg)
+                    pending_acks.append(seq)
+                    seq += 1
+                    # Simulate pipelining: allow up to 3 chunks in flight before acking
+                    if len(pending_acks) >= 3:
+                        await ws.send(json.dumps({"type": "ack", "job_id": active_job, "seq": pending_acks.pop(0)}))
+                    if seq == 4:
+                        await ws.send(b"<ivec><status>processing</status></ivec>")
+                else:
+                    ctrl = json.loads(msg)
+                    if ctrl["type"] == "job_start":
+                        active_job = ctrl["job_id"]
+                        seq = 0
+                        pending_acks.clear()
+                    elif ctrl["type"] == "job_end":
+                        assert ctrl["job_id"] == active_job
+                        await ws.send(b"<ivec><status>idle</status></ivec>")
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "job_done",
+                                    "job_id": active_job,
+                                    "total_bytes": sum(len(c) for c in received_chunks),
+                                }
+                            )
+                        )
+                        break
+
+                # Flush remaining buffered acks when ws queue drains briefly so window advances
+                while pending_acks and len(received_chunks) >= 8:
+                    await ws.send(json.dumps({"type": "ack", "job_id": active_job, "seq": pending_acks.pop(0)}))
+
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            assert proc.returncode == 0, f"stderr={stderr.decode()}"
+
+            # Also verify /api/print direct_raw roundtrip + upload file deletion
+            jpeg_bytes = _make_test_jpeg()
+            async with httpx.AsyncClient(
+                base_url=bridge_server["base_url"],
+                headers={"Authorization": "Bearer api-bearer-xyz"},
+            ) as api_client:
+                resp = await api_client.post(
+                    "/api/print",
+                    files={"file": ("test.jpg", jpeg_bytes, "image/jpeg")},
+                    data={"page_size": "4x6", "media_type": "glossygold", "color_mode": "color", "copies": "1"},
+                )
+                assert resp.status_code == 200
+                web_job_id = resp.json()["job"]["job_id"]
+
+                web_chunks = []
+                wseq = 0
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                    if isinstance(msg, bytes):
+                        web_chunks.append(msg)
+                        await ws.send(json.dumps({"type": "ack", "job_id": web_job_id, "seq": wseq}))
+                        wseq += 1
+                    else:
+                        ctrl = json.loads(msg)
+                        if ctrl["type"] == "job_end" and ctrl["job_id"] == web_job_id:
+                            await ws.send(json.dumps({"type": "job_done", "job_id": web_job_id, "total_bytes": len(jpeg_bytes)}))
+                            break
+
+                assert b"".join(web_chunks) == jpeg_bytes
+
+                # Ensure temp upload file was deleted
+                await asyncio.sleep(0.1)
+                assert list(bridge_server["upload_dir"].glob("*")) == []
+
+                st = (await api_client.get("/api/status")).json()
+                assert st["printer"]["online"] is True
+                assert st["printer"]["printer_connected"] is True
+                assert any(j["job_id"] == web_job_id and j["status"] == "done" for j in st["jobs"])
+
+    asyncio.run(run_test())
+
+    received_all = b"".join(received_chunks)
+    assert hashlib.sha256(received_all).hexdigest() == expected_sha
+
+
+def test_midjob_printer_disconnect_returns_retry(bridge_server, tmp_path):
+    sample_file = tmp_path / "disconnect_job.bin"
+    sample_file.write_bytes(os.urandom(32 * 1024))
+
+    async def run_test():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "device1",
+                        "token": "dev-secret-123",
+                        "fw_version": "1.0.0-test",
+                    }
+                )
+            )
+            await ws.recv()
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "status",
+                        "printer_connected": True,
+                        "usb_vid_pid": "04a9:18d0",
+                    }
+                )
+            )
+
+            env = os.environ.copy()
+            env["BRIDGE_SOCKET_PATH"] = str(bridge_server["sock_path"])
+            env["DEVICE_URI"] = "esp32bridge://device1"
+            proc = await asyncio.create_subprocess_exec(
+                str(BACKEND_BIN),
+                "101",
+                "aayush",
+                "fail.pdf",
+                "1",
+                "PageSize=A4",
+                str(sample_file),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            # Receive job_start and 1 chunk, then simulate USB printer disconnect
+            while True:
+                msg = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(msg, bytes):
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "status",
+                                "printer_connected": False,
+                                "usb_vid_pid": "",
+                            }
+                        )
+                    )
+                    break
+
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            assert proc.returncode == 6, f"Expected CUPS_BACKEND_RETRY(6), got {proc.returncode}: {stderr.decode()}"
+
+    asyncio.run(run_test())
+
+
+def test_port_status_and_sigterm_cancel(bridge_server, tmp_path):
+    import httpx
+    import signal
+
+    async def run_test():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "device1",
+                        "token": "dev-secret-123",
+                        "fw_version": "1.0.0-test",
+                    }
+                )
+            )
+            await ws.recv()
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "status",
+                        "printer_connected": True,
+                        "usb_vid_pid": "04a9:18d0",
+                        "port_status": 0x38,  # bit5=1 -> paper empty
+                        "paper_empty": True,
+                        "selected": True,
+                        "port_error": False,
+                    }
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(
+                base_url=bridge_server["base_url"],
+                headers={"Authorization": "Bearer api-bearer-xyz"},
+            ) as api_client:
+                st = (await api_client.get("/api/status")).json()
+                assert st["printer"]["paper_empty"] is True
+                assert st["printer"]["printer_state"]["detail"] == "media_empty"
+
+            # Now test SIGTERM cancel on esp32bridge reading from stdin pipe triggers soft_reset
+            env = os.environ.copy()
+            env["BRIDGE_SOCKET_PATH"] = str(bridge_server["sock_path"])
+            env["DEVICE_URI"] = "esp32bridge://device1"
+            proc = await asyncio.create_subprocess_exec(
+                str(BACKEND_BIN),
+                "102",
+                "aayush",
+                "cancel.pdf",
+                "1",
+                "PageSize=A4",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(os.urandom(16384))
+            await proc.stdin.drain()
+
+            # Wait for job_start + chunk, then send SIGTERM like CUPS cancel
+            while True:
+                msg = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(msg, bytes):
+                    await ws.send(json.dumps({"type": "ack", "job_id": "cups-102", "seq": 0}))
+                    break
+
+            proc.send_signal(signal.SIGTERM)
+            proc.stdin.close()
+
+            saw_soft_reset = False
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                if isinstance(msg, str):
+                    ctrl = json.loads(msg)
+                    if ctrl.get("type") == "control" and ctrl.get("action") == "soft_reset":
+                        saw_soft_reset = True
+                        break
+            assert saw_soft_reset is True
+            await asyncio.wait_for(proc.communicate(), timeout=5.0)
+
+            # Also verify web API job cancel + duplex metadata on /api/print
+            async with httpx.AsyncClient(
+                base_url=bridge_server["base_url"],
+                headers={"Authorization": "Bearer api-bearer-xyz"},
+            ) as api_client:
+                resp = await api_client.post(
+                    "/api/print",
+                    files={"file": ("doc.pdf", b"%PDF-1.4\n" + (b"x" * 32768), "application/pdf")},
+                    data={
+                        "page_size": "A4",
+                        "media_type": "plain",
+                        "color_mode": "bw",
+                        "copies": "1",
+                        "page_set": "even",
+                        "page_ranges": "2-10",
+                        "output_order": "reverse",
+                        "fit_to_page": "true",
+                    },
+                )
+                assert resp.status_code == 200
+                job = resp.json()["job"]
+                assert job["page_set"] == "even"
+                assert job["page_ranges"] == "2-10"
+                assert job["output_order"] == "reverse"
+
+                cancel_resp = await api_client.post(f"/api/jobs/{job['job_id']}/cancel")
+                assert cancel_resp.status_code == 200
+                assert cancel_resp.json()["job"]["status"] == "error"
+
+    asyncio.run(run_test())
+
+
+def test_stale_device_heartbeat_timeout(bridge_server, monkeypatch):
+    import httpx
+    import server.bridge_hub as hub_mod
+
+    monkeypatch.setattr(hub_mod, "IDLE_RECEIVE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(hub_mod, "PONG_RECEIVE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(hub_mod, "DEAD_LINK_TIMEOUT_S", 0.4)
+
+    async def run_test():
+        async with websockets.connect(bridge_server["ws_url"], ping_interval=None) as ws:
+            await ws.send(
+                json.dumps({"type": "hello", "device_id": "device1", "token": "dev-secret-123", "fw_version": "1.0"})
+            )
+            await ws.recv()
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "status",
+                        "printer_connected": False,
+                        "usb_debug": "skip(0bda:0151 c=00)",
+                    }
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(
+                base_url=bridge_server["base_url"],
+                headers={"Authorization": "Bearer api-bearer-xyz"},
+            ) as client:
+                st = (await client.get("/api/status")).json()
+                assert st["printer"]["online"] is True
+                assert st["printer"]["usb_debug"] == "skip(0bda:0151 c=00)"
+
+                # Wait silently without sending pong: server must ping & drop dead session
+                msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                assert json.loads(msg)["type"] == "ping"
+                await asyncio.sleep(0.35)
+
+                st_after = (await client.get("/api/status")).json()
+                assert st_after["printer"]["online"] is False
+
+    asyncio.run(run_test())
+
+
+

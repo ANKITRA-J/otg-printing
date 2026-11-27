@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Custom CUPS backend (esp32bridge) that streams print data over a local Unix socket."""
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+
+CUPS_BACKEND_OK = 0
+CUPS_BACKEND_FAILED = 1
+CUPS_BACKEND_RETRY = 6
+CANCEL_MARKER = 0xFFFFFFFF
+
+SOCKET_PATH = os.environ.get("BRIDGE_SOCKET_PATH", "/run/canon-bridge/bridge.sock")
+CHUNK_SIZE = 16384
+
+_canceled = False
+
+
+class _JobCanceled(BaseException):
+    pass
+
+
+def _handle_sigterm(_signum, _frame):
+    global _canceled
+    _canceled = True
+    raise _JobCanceled()
+
+
+def _parse_device_id(uri: str) -> str:
+    # Example: esp32bridge://device1
+    if "://" in uri:
+        rest = uri.split("://", 1)[1]
+        return rest.split("/", 1)[0].split("?", 1)[0] or "device1"
+    return "device1"
+
+
+def _extract_bridge_job_id(options: str) -> str:
+    m = re.search(r"(?:^|\s)bridge_job_id=([^\s]+)", options or "")
+    return m.group(1) if m else ""
+
+
+def _read_line(sock: socket.socket) -> str:
+    buf = bytearray()
+    while True:
+        b = sock.recv(1)
+        if not b or b == b"\n":
+            break
+        buf.extend(b)
+    return buf.decode("utf-8", errors="replace")
+
+
+def main() -> int:
+    global _canceled
+    _canceled = False
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    if len(sys.argv) == 1:
+        sys.stdout.write(
+            'direct esp32bridge://device1 "ESP32-S3 Canon Print Bridge" '
+            '"Canon G2770 WiFi Print Bridge"\n'
+        )
+        sys.stdout.flush()
+        return CUPS_BACKEND_OK
+
+    if len(sys.argv) not in (6, 7):
+        sys.stderr.write("ERROR: Usage: esp32bridge job-id user title copies options [file]\n")
+        return CUPS_BACKEND_FAILED
+
+    device_uri = os.environ.get("DEVICE_URI") or sys.argv[0]
+    device_id = _parse_device_id(device_uri)
+    cups_job_id = sys.argv[1]
+    user = sys.argv[2]
+    title = sys.argv[3]
+    copies = int(sys.argv[4]) if sys.argv[4].isdigit() else 1
+    options = sys.argv[5]
+    input_path = sys.argv[6] if len(sys.argv) == 7 else None
+
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(SOCKET_PATH)
+    except OSError as exc:
+        sys.stderr.write(f"INFO: Bridge daemon unavailable ({exc}), retrying\n")
+        return CUPS_BACKEND_RETRY
+
+    try:
+        header = {
+            "device_id": device_id,
+            "cups_job_id": cups_job_id,
+            "user": user,
+            "title": title,
+            "copies": copies,
+            "options": options,
+            "bridge_job_id": _extract_bridge_job_id(options),
+        }
+        sock.sendall((json.dumps(header) + "\n").encode("utf-8"))
+
+        if input_path:
+            stream = open(input_path, "rb")
+        else:
+            stream = sys.stdin.buffer
+
+        try:
+            while not _canceled:
+                chunk = stream.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                sock.sendall(struct.pack(">I", len(chunk)))
+                sock.sendall(chunk)
+        except _JobCanceled:
+            _canceled = True
+        finally:
+            if input_path:
+                stream.close()
+
+        if _canceled:
+            sock.sendall(struct.pack(">I", CANCEL_MARKER))
+            sys.stderr.write("INFO: Print job canceled\n")
+            return CUPS_BACKEND_OK
+
+        # Send EOF marker
+        sock.sendall(struct.pack(">I", 0))
+        resp_raw = _read_line(sock)
+        if not resp_raw:
+            sys.stderr.write("ERROR: Bridge daemon closed connection unexpectedly\n")
+            return CUPS_BACKEND_RETRY
+
+        resp = json.loads(resp_raw)
+        detail = resp.get("detail", "")
+        cups_state = resp.get("cups_state", "")
+        if cups_state:
+            sys.stderr.write(f"STATE: {cups_state}\n")
+        exit_code = int(resp.get("exit_code", CUPS_BACKEND_FAILED))
+        if resp.get("ok"):
+            sys.stderr.write(f"INFO: {detail}\n")
+            return CUPS_BACKEND_OK
+
+        sys.stderr.write(f"INFO: {detail}\n")
+        return exit_code
+    except Exception as exc:
+        sys.stderr.write(f"ERROR: esp32bridge failure: {exc}\n")
+        return CUPS_BACKEND_RETRY
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,16 @@
+.venv/
+.pytest_cache/
+.env
+build/
+__pycache__/
+*.pyc
+*.canon.bin
+.DS_Store
+android/.gradle/
+android/local.properties
+android/**/build/
+*.iml
+android/.idea/
+*.jks
+*.keystore
+releases/*.apk
