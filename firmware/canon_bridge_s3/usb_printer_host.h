@@ -20,6 +20,7 @@ public:
     String ieee1284Id() const;
     String descriptorSummary() const;
     String usbDebug() const;
+    uint8_t ifaceProto() const;
 
     // Zero-copy async Bulk OUT API: acquire a free DMA slot, fill it, then submit or abort.
     int acquireOutSlot(uint8_t **bufOut, size_t *capOut);
@@ -81,6 +82,7 @@ private:
 
     uint8_t _ifaceNum;
     uint8_t _altSetting;
+    uint8_t _ifaceProto;
     uint8_t _epOutAddr;
     uint8_t _epInAddr;
     uint16_t _epOutMps;

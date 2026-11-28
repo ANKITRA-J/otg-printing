@@ -117,6 +117,7 @@ object DocumentPrintPipeline {
             TransportPreference.IPP_USB -> {
                 if (snapshot.supportedResolutions.isEmpty() || 300 in snapshot.supportedResolutions) 300 else 600
             }
+            TransportPreference.SHRIKE_WIFI -> 600
             TransportPreference.CLOUD_BRIDGE -> options.quality.dpi
             TransportPreference.AUTO -> {
                 if (snapshot.ippVerified && 300 in snapshot.supportedResolutions) 300 else 600

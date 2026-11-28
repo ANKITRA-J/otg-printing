@@ -105,6 +105,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.canonbridge.g2770.bridge.LanDiscovery
 import com.canonbridge.g2770.engine.PageSelector
 import com.canonbridge.g2770.model.AppThemeMode
 import com.canonbridge.g2770.model.ColorMode
@@ -197,6 +198,7 @@ data class PrintProgressUi(
 )
 
 data class BridgeSettingsUi(
+    val shrikeHost: String = "",
     val wsUrl: String = "",
     val deviceId: String = "printer-1",
     val deviceToken: String = "",
@@ -230,6 +232,9 @@ fun CanonBridgeAppScreen(
     phoneIp: String?,
     isScanningServer: Boolean,
     lanDiscoveryNote: String?,
+    shrikeBridge: LanDiscovery.ShrikeBridgeStatus?,
+    isScanningShrike: Boolean,
+    shrikeNote: String?,
     onPickFile: () -> Unit,
     onGrantUsbPermission: () -> Unit,
     onRefreshPrinter: () -> Unit,
@@ -245,6 +250,8 @@ fun CanonBridgeAppScreen(
     onSaveBridgeSettings: (BridgeSettingsUi) -> Unit,
     onToggleBridgeService: (Boolean) -> Unit,
     onScanForServer: () -> Unit,
+    onScanForShrike: () -> Unit,
+    onResetShrikePrinter: () -> Unit,
     onOpenSystemPrintSettings: () -> Unit
 ) {
     val palette = if (isDarkTheme) DarkPalette else LightPalette
@@ -285,22 +292,29 @@ fun CanonBridgeAppScreen(
         MaterialTheme(colorScheme = colorScheme, typography = typography) {
             var overflowExpanded by remember { mutableStateOf(false) }
             var setupDraft by remember { mutableStateOf(bridgeSettings) }
-            var lastSyncedUrls by remember { mutableStateOf(bridgeSettings.httpBaseUrl to bridgeSettings.wsUrl) }
+            var lastSyncedKeys by remember {
+                mutableStateOf(Triple(bridgeSettings.shrikeHost, bridgeSettings.httpBaseUrl, bridgeSettings.wsUrl))
+            }
 
             LaunchedEffect(bridgeSettings) {
-                val incoming = bridgeSettings.httpBaseUrl to bridgeSettings.wsUrl
-                if (incoming != lastSyncedUrls) {
+                val incoming = Triple(bridgeSettings.shrikeHost, bridgeSettings.httpBaseUrl, bridgeSettings.wsUrl)
+                if (incoming != lastSyncedKeys) {
                     setupDraft = setupDraft.copy(
+                        shrikeHost = bridgeSettings.shrikeHost,
                         httpBaseUrl = bridgeSettings.httpBaseUrl,
                         wsUrl = bridgeSettings.wsUrl
                     )
-                    lastSyncedUrls = incoming
+                    lastSyncedKeys = incoming
                 }
             }
 
+            val usbReady = printer.usbAttached && printer.permissionGranted
+            val shrikeReady = shrikeBridge?.printerConnected == true
+            val anyReady = usbReady || shrikeReady
             val dotColor = when {
-                printer.usbAttached && printer.permissionGranted && !printer.paperEmpty && !printer.portError -> palette.green
-                printer.usbAttached -> palette.orange
+                usbReady && !printer.paperEmpty && !printer.portError -> palette.green
+                !usbReady && shrikeReady && shrikeBridge?.paperEmpty == false && !shrikeBridge.portError -> palette.green
+                printer.usbAttached || shrikeBridge != null -> palette.orange
                 else -> palette.textSecondary
             }
 
@@ -353,7 +367,7 @@ fun CanonBridgeAppScreen(
                                         ) {
                                             DropdownMenuItem(
                                                 text = { Text("Test Print", color = palette.textPrimary) },
-                                                enabled = printer.usbAttached && printer.permissionGranted && !printProgress.active,
+                                                enabled = anyReady && !printProgress.active,
                                                 onClick = {
                                                     overflowExpanded = false
                                                     onPrintTestPage()
@@ -361,7 +375,7 @@ fun CanonBridgeAppScreen(
                                             )
                                             DropdownMenuItem(
                                                 text = { Text("Reset Connection", color = palette.textPrimary) },
-                                                enabled = printer.usbAttached && printer.permissionGranted && !printProgress.active,
+                                                enabled = (usbReady || shrikeBridge != null) && !printProgress.active,
                                                 onClick = {
                                                     overflowExpanded = false
                                                     onResetPrinterConnection()
@@ -397,6 +411,8 @@ fun CanonBridgeAppScreen(
                     when (selectedTab) {
                         0 -> PrintTab(
                             printer = printer,
+                            shrikeBridge = shrikeBridge,
+                            isScanningShrike = isScanningShrike,
                             selectedDoc = selectedDoc,
                             previewBitmap = previewBitmap,
                             previewPageIndex = previewPageIndex,
@@ -404,6 +420,7 @@ fun CanonBridgeAppScreen(
                             busy = printProgress.active,
                             hasRemoteServer = bridgeSettings.httpBaseUrl.isNotBlank(),
                             onGrantPermission = onGrantUsbPermission,
+                            onScanShrike = onScanForShrike,
                             onTestPage = onPrintTestPage,
                             onPickFile = onPickFile,
                             onPreviewPageChange = onPreviewPageChange,
@@ -413,6 +430,9 @@ fun CanonBridgeAppScreen(
                         1 -> HistoryTab(jobs = jobs, logs = logs)
                         2 -> SetupTab(
                             printer = printer,
+                            shrikeBridge = shrikeBridge,
+                            isScanningShrike = isScanningShrike,
+                            shrikeNote = shrikeNote,
                             options = options,
                             themeMode = themeMode,
                             onThemeModeChange = onThemeModeChange,
@@ -428,6 +448,8 @@ fun CanonBridgeAppScreen(
                             onSaveSettings = onSaveBridgeSettings,
                             onToggleBridge = onToggleBridgeService,
                             onScanForServer = onScanForServer,
+                            onScanForShrike = onScanForShrike,
+                            onResetShrikePrinter = onResetShrikePrinter,
                             onOpenPrintSettings = onOpenSystemPrintSettings
                         )
                     }
@@ -665,24 +687,34 @@ private fun GlobalActivityBanner(
 @Composable
 private fun PrinterStatusCard(
     printer: PrinterSnapshot,
+    shrikeBridge: LanDiscovery.ShrikeBridgeStatus?,
+    isScanningShrike: Boolean,
     onGrantPermission: () -> Unit,
+    onScanShrike: () -> Unit,
     onTestPage: () -> Unit,
     busy: Boolean
 ) {
     val palette = LocalAppPalette.current
     val needsPerm = printer.usbAttached && !printer.permissionGranted
-    val hasError = printer.usbAttached && printer.permissionGranted && (printer.paperEmpty || printer.portError)
-    val isReady = printer.usbAttached && printer.permissionGranted && !hasError
+    val usbReady = printer.usbAttached && printer.permissionGranted
+    val usbError = usbReady && (printer.paperEmpty || printer.portError)
+    val shrikeOnline = shrikeBridge != null
+    val shrikeReady = shrikeBridge?.printerConnected == true
+    val shrikeError = shrikeReady && (shrikeBridge?.paperEmpty == true || shrikeBridge?.portError == true)
+
+    val useShrikeDisplay = !printer.usbAttached && shrikeOnline
+    val isReady = if (useShrikeDisplay) (shrikeReady && !shrikeError) else (usbReady && !usbError)
+    val hasError = if (useShrikeDisplay) shrikeError else usbError
 
     val badgeBg = when {
-        !printer.usbAttached -> palette.trackFill
-        needsPerm -> palette.orangeTint
+        !printer.usbAttached && !shrikeOnline -> palette.trackFill
+        needsPerm || (useShrikeDisplay && !shrikeReady) -> palette.orangeTint
         hasError -> palette.redTint
         else -> palette.greenTint
     }
     val badgeFg = when {
-        !printer.usbAttached -> palette.textSecondary
-        needsPerm -> palette.orange
+        !printer.usbAttached && !shrikeOnline -> palette.textSecondary
+        needsPerm || (useShrikeDisplay && !shrikeReady) -> palette.orange
         hasError -> palette.red
         else -> palette.green
     }
@@ -710,7 +742,11 @@ private fun PrinterStatusCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (isReady) Icons.Default.CheckCircle else Icons.Default.Usb,
+                            imageVector = when {
+                                isReady -> Icons.Default.CheckCircle
+                                useShrikeDisplay -> Icons.Default.Wifi
+                                else -> Icons.Default.Usb
+                            },
                             contentDescription = null,
                             tint = badgeFg,
                             modifier = Modifier.size(21.dp)
@@ -720,10 +756,18 @@ private fun PrinterStatusCard(
                     Column {
                         Text(
                             text = when {
-                                !printer.usbAttached -> "Printer Not Connected"
-                                printer.paperEmpty -> "Paper Tray Empty"
-                                printer.portError -> "Printer Needs Attention"
-                                else -> printer.deviceName.ifBlank { "Canon PIXMA G2770" }
+                                printer.usbAttached -> when {
+                                    printer.paperEmpty -> "Paper Tray Empty"
+                                    printer.portError -> "Printer Needs Attention"
+                                    else -> printer.deviceName.ifBlank { "Canon PIXMA G2770" }
+                                }
+                                shrikeReady -> when {
+                                    shrikeBridge?.paperEmpty == true -> "Paper Tray Empty"
+                                    shrikeBridge?.portError == true -> "Printer Needs Attention"
+                                    else -> shrikeBridge?.printerName ?: "Canon PIXMA G2770"
+                                }
+                                shrikeOnline -> "Shrike-Fi Online (${shrikeBridge?.host})"
+                                else -> "Printer Not Connected"
                             },
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp,
@@ -733,14 +777,17 @@ private fun PrinterStatusCard(
                         )
                         Text(
                             text = when {
-                                !printer.usbAttached -> "Connect via USB-C cable"
                                 needsPerm && printer.permissionDenied -> "USB permission denied"
                                 needsPerm -> "USB permission required"
-                                friendlyReason.isNotBlank() -> friendlyReason
-                                else -> "Ready"
+                                usbReady && friendlyReason.isNotBlank() -> friendlyReason
+                                usbReady -> "Ready via USB-C"
+                                shrikeReady -> "Ready via Shrike-Fi (${shrikeBridge?.host})"
+                                shrikeOnline -> "Plug G2770 into Shrike-Fi POWER port"
+                                isScanningShrike -> "Searching Wi-Fi for Shrike-Fi..."
+                                else -> "Connect USB-C or Shrike-Fi Wi-Fi"
                             },
                             fontSize = 13.sp,
-                            color = if (needsPerm && printer.permissionDenied) palette.orange else palette.textSecondary,
+                            color = if ((needsPerm && printer.permissionDenied) || (shrikeOnline && !shrikeReady)) palette.orange else palette.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -772,6 +819,22 @@ private fun PrinterStatusCard(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                         ) {
                             Text("Test Print", fontSize = 13.sp, color = palette.blue, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    !printer.usbAttached -> {
+                        OutlinedButton(
+                            onClick = onScanShrike,
+                            enabled = !busy && !isScanningShrike,
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                if (isScanningShrike) "Scanning" else "Find Wi-Fi",
+                                fontSize = 13.sp,
+                                color = palette.blue,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
@@ -843,6 +906,8 @@ private fun PrinterStatusCard(
 @Composable
 private fun PrintTab(
     printer: PrinterSnapshot,
+    shrikeBridge: LanDiscovery.ShrikeBridgeStatus?,
+    isScanningShrike: Boolean,
     selectedDoc: DocumentPrintPipeline.DocumentMetadata?,
     previewBitmap: Bitmap?,
     previewPageIndex: Int,
@@ -850,6 +915,7 @@ private fun PrintTab(
     busy: Boolean,
     hasRemoteServer: Boolean,
     onGrantPermission: () -> Unit,
+    onScanShrike: () -> Unit,
     onTestPage: () -> Unit,
     onPickFile: () -> Unit,
     onPreviewPageChange: (Int) -> Unit,
@@ -882,7 +948,10 @@ private fun PrintTab(
     ) {
         PrinterStatusCard(
             printer = printer,
+            shrikeBridge = shrikeBridge,
+            isScanningShrike = isScanningShrike,
             onGrantPermission = onGrantPermission,
+            onScanShrike = onScanShrike,
             onTestPage = onTestPage,
             busy = busy
         )
@@ -1114,7 +1183,10 @@ private fun PrintTab(
                     onSelect = { onOptionsChange(options.copy(paperSize = it)) }
                 )
 
-                if (hasRemoteServer || options.transport == TransportPreference.CLOUD_BRIDGE) {
+                if (shrikeBridge != null || hasRemoteServer ||
+                    options.transport == TransportPreference.SHRIKE_WIFI ||
+                    options.transport == TransportPreference.CLOUD_BRIDGE
+                ) {
                     HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
                     Row(
                         modifier = Modifier
@@ -1123,19 +1195,21 @@ private fun PrintTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Destination", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                        val isRemote = options.transport == TransportPreference.CLOUD_BRIDGE
-                        AppleSegmentedControl(
-                            items = listOf(false, true),
-                            selected = isRemote,
-                            label = { if (it) "Remote" else "USB" },
-                            onSelect = { remote ->
-                                onOptionsChange(
-                                    options.copy(
-                                        transport = if (remote) TransportPreference.CLOUD_BRIDGE else TransportPreference.AUTO
-                                    )
-                                )
+                        Text("Print Via", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        val modeChoices = buildList {
+                            add(TransportPreference.AUTO to "Auto")
+                            add(TransportPreference.SHRIKE_WIFI to "Shrike-Fi")
+                            if (hasRemoteServer || options.transport == TransportPreference.CLOUD_BRIDGE) {
+                                add(TransportPreference.CLOUD_BRIDGE to "Remote")
                             }
+                        }
+                        val selectedChoice = modeChoices.firstOrNull { it.first == options.transport }?.first
+                            ?: TransportPreference.AUTO
+                        AppleSegmentedControl(
+                            items = modeChoices.map { it.first },
+                            selected = selectedChoice,
+                            label = { pref -> modeChoices.first { it.first == pref }.second },
+                            onSelect = { onOptionsChange(options.copy(transport = it)) }
                         )
                     }
                 }
@@ -1277,8 +1351,14 @@ private fun PrintTab(
 
         // Primary CTA Button (always concise action text, never cluttered with helper prose)
         val usbReady = printer.usbAttached && printer.permissionGranted
+        val shrikeReady = shrikeBridge?.printerConnected == true
         val isRemote = options.transport == TransportPreference.CLOUD_BRIDGE
-        val canPrint = !busy && selectedDoc != null && rangeError == null && (isRemote || usbReady)
+        val canPrint = !busy && selectedDoc != null && rangeError == null && when (options.transport) {
+            TransportPreference.CLOUD_BRIDGE -> true
+            TransportPreference.SHRIKE_WIFI -> shrikeReady
+            TransportPreference.AUTO -> usbReady || shrikeReady
+            TransportPreference.IPP_USB, TransportPreference.CANON_IVEC -> usbReady
+        }
 
         Button(
             onClick = onStartPrint,
@@ -1456,6 +1536,9 @@ private fun HistoryTab(
 @Composable
 private fun SetupTab(
     printer: PrinterSnapshot,
+    shrikeBridge: LanDiscovery.ShrikeBridgeStatus?,
+    isScanningShrike: Boolean,
+    shrikeNote: String?,
     options: PrintOptions,
     themeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
@@ -1471,9 +1554,12 @@ private fun SetupTab(
     onSaveSettings: (BridgeSettingsUi) -> Unit,
     onToggleBridge: (Boolean) -> Unit,
     onScanForServer: () -> Unit,
+    onScanForShrike: () -> Unit,
+    onResetShrikePrinter: () -> Unit,
     onOpenPrintSettings: () -> Unit
 ) {
     val palette = LocalAppPalette.current
+    var showShrikeConfig by remember { mutableStateOf(true) }
     var showRemoteServer by remember {
         mutableStateOf(draft.httpBaseUrl.isNotBlank() || draft.wsUrl.isNotBlank() || bridgeRunning)
     }
@@ -1532,6 +1618,144 @@ private fun SetupTab(
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
                 ) {
                     Text("Print Settings", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Shrike-Fi Direct Wi-Fi Bridge
+        Card(
+            colors = CardDefaults.cardColors(containerColor = palette.cardBg),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(0.5.dp, palette.divider)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showShrikeConfig = !showShrikeConfig }
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            Icons.Default.Wifi,
+                            contentDescription = null,
+                            tint = when {
+                                shrikeBridge?.printerConnected == true -> palette.green
+                                shrikeBridge != null -> palette.orange
+                                else -> palette.blue
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Shrike-Fi Wi-Fi Bridge", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = palette.textPrimary)
+                            val sub = when {
+                                shrikeBridge?.printerConnected == true -> "${shrikeBridge.host} · ${shrikeBridge.printerName} ready"
+                                shrikeBridge != null -> "${shrikeBridge.host} · Waiting for printer on POWER"
+                                isScanningShrike -> "Searching Wi-Fi..."
+                                draft.shrikeHost.isNotBlank() -> "Saved: ${draft.shrikeHost}"
+                                else -> "Tap Scan Wi-Fi to connect"
+                            }
+                            Text(sub, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Icon(
+                        imageVector = if (showShrikeConfig) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = palette.textSecondary
+                    )
+                }
+
+                AnimatedVisibility(visible = showShrikeConfig) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.subPanelBg)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            color = palette.cardBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.5.dp, palette.divider),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (phoneIp != null) "Phone IP: $phoneIp" else "Wi-Fi not connected",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    style = TabularNumStyle,
+                                    color = palette.textPrimary
+                                )
+                                if (shrikeBridge != null) {
+                                    Text(
+                                        text = if (shrikeBridge.printerConnected) {
+                                            "Shrike-Fi ${shrikeBridge.host} · USB ${shrikeBridge.usbVidPid} · ${shrikeBridge.rssi} dBm"
+                                        } else {
+                                            "Shrike-Fi ${shrikeBridge.host} online (${shrikeBridge.rssi} dBm) · Plug printer into POWER port"
+                                        },
+                                        fontSize = 12.sp,
+                                        color = if (shrikeBridge.printerConnected) palette.greenText else palette.orange,
+                                        style = TabularNumStyle
+                                    )
+                                } else if (!shrikeNote.isNullOrBlank()) {
+                                    Text(shrikeNote, fontSize = 12.sp, color = palette.textSecondary)
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = onScanForShrike,
+                            enabled = !isScanningShrike,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.blue, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
+                        ) {
+                            if (isScanningShrike) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Scanning...")
+                            } else {
+                                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Scan Wi-Fi for Shrike-Fi", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = draft.shrikeHost,
+                            onValueChange = { onDraftChange(draft.copy(shrikeHost = it)) },
+                            label = { Text("Shrike-Fi IP (Optional)") },
+                            placeholder = { Text("192.168.1.12") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = palette.blue, unfocusedBorderColor = palette.inputBorder)
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    onSaveSettings(draft)
+                                    onScanForShrike()
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, palette.inputBorder),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Save & Check", color = palette.blue, fontWeight = FontWeight.Medium) }
+                            OutlinedButton(
+                                onClick = onResetShrikePrinter,
+                                enabled = shrikeBridge != null || draft.shrikeHost.isNotBlank(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, palette.inputBorder),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Reset Printer", color = palette.textPrimary, fontWeight = FontWeight.Medium) }
+                        }
+                    }
                 }
             }
         }

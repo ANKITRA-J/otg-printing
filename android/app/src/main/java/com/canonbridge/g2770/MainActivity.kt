@@ -27,6 +27,7 @@ import androidx.lifecycle.lifecycleScope
 import com.canonbridge.g2770.bridge.CloudBridgeService
 import com.canonbridge.g2770.bridge.CloudPrintClient
 import com.canonbridge.g2770.bridge.LanDiscovery
+import com.canonbridge.g2770.bridge.ShrikeWifiClient
 import com.canonbridge.g2770.engine.PageSelector
 import com.canonbridge.g2770.model.AppThemeMode
 import com.canonbridge.g2770.model.ColorMode
@@ -45,6 +46,8 @@ import com.canonbridge.g2770.ui.PrintProgressUi
 import com.canonbridge.g2770.usb.UsbPrinterManager
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -67,6 +70,9 @@ class MainActivity : ComponentActivity() {
     private var phoneIp by mutableStateOf<String?>(null)
     private var isScanningServer by mutableStateOf(false)
     private var lanDiscoveryNote by mutableStateOf<String?>(null)
+    private var shrikeBridge by mutableStateOf<LanDiscovery.ShrikeBridgeStatus?>(null)
+    private var isScanningShrike by mutableStateOf(false)
+    private var shrikeNote by mutableStateOf<String?>(null)
 
     private var activeCancelFlag: AtomicBoolean? = null
     private var pendingBridgeStart = false
@@ -102,8 +108,23 @@ class MainActivity : ComponentActivity() {
         loadSavedSettings()
 
         phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
+        if (phoneIp != null) {
+            triggerShrikeDiscovery(userInitiated = false)
+        }
         if (bridgeSettings.httpBaseUrl.isBlank() && bridgeSettings.wsUrl.isBlank() && phoneIp != null) {
             triggerLanScan(userInitiated = false)
+        }
+        lifecycleScope.launch {
+            while (isActive) {
+                delay(4000)
+                val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                if (targetHost.isNotBlank() && !isScanningShrike && !printProgress.active) {
+                    val fresh = LanDiscovery.probeShrike(targetHost)
+                    if (fresh != null) {
+                        shrikeBridge = fresh
+                    }
+                }
+            }
         }
 
         if (savedInstanceState != null) {
@@ -164,6 +185,9 @@ class MainActivity : ComponentActivity() {
                 phoneIp = phoneIp,
                 isScanningServer = isScanningServer,
                 lanDiscoveryNote = lanDiscoveryNote,
+                shrikeBridge = shrikeBridge,
+                isScanningShrike = isScanningShrike,
+                shrikeNote = shrikeNote,
                 onPickFile = {
                     openDocLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png", "image/*"))
                 },
@@ -171,16 +195,25 @@ class MainActivity : ComponentActivity() {
                 onRefreshPrinter = {
                     lifecycleScope.launch {
                         usbManager.refreshSync()
-                        if (usbManager.snapshot.value.permissionGranted) {
-                            usbManager.probePrinter()
-                        } else {
-                            usbManager.requestPermissionIfNeeded()
+                        if (usbManager.snapshot.value.usbAttached) {
+                            if (usbManager.snapshot.value.permissionGranted) {
+                                usbManager.probePrinter()
+                            } else {
+                                usbManager.requestPermissionIfNeeded()
+                            }
                         }
+                        triggerShrikeDiscovery(userInitiated = false)
                     }
                 },
                 onResetPrinterConnection = {
                     lifecycleScope.launch {
-                        val ok = usbManager.sendSoftReset()
+                        val usbReady = usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted
+                        val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                        val ok = when {
+                            usbReady -> usbManager.sendSoftReset()
+                            shrikeHost.isNotBlank() -> ShrikeWifiClient.sendSoftReset(shrikeHost)
+                            else -> false
+                        }
                         statusMessage = if (ok) {
                             "Printer connection refreshed"
                         } else {
@@ -197,7 +230,15 @@ class MainActivity : ComponentActivity() {
                 onStartPrint = { startPrintJob() },
                 onCancelPrint = {
                     activeCancelFlag?.set(true)
-                    lifecycleScope.launch { usbManager.sendSoftReset() }
+                    lifecycleScope.launch {
+                        val usbReady = usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted
+                        val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                        if (usbReady) {
+                            usbManager.sendSoftReset()
+                        } else if (shrikeHost.isNotBlank()) {
+                            ShrikeWifiClient.sendSoftReset(shrikeHost)
+                        }
+                    }
                 },
                 onDismissStatus = { statusMessage = null },
                 onDismissDuplexDialog = {
@@ -215,6 +256,14 @@ class MainActivity : ComponentActivity() {
                 onSaveBridgeSettings = { saveSettings(it, showMessage = true) },
                 onToggleBridgeService = { enable -> toggleRelayService(enable) },
                 onScanForServer = { triggerLanScan(userInitiated = true) },
+                onScanForShrike = { triggerShrikeDiscovery(userInitiated = true) },
+                onResetShrikePrinter = {
+                    lifecycleScope.launch {
+                        val host = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                        val ok = host.isNotBlank() && ShrikeWifiClient.sendSoftReset(host)
+                        statusMessage = if (ok) "Shrike-Fi printer reset sent" else "Shrike-Fi unreachable"
+                    }
+                },
                 onOpenSystemPrintSettings = {
                     runCatching {
                         startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
@@ -232,6 +281,9 @@ class MainActivity : ComponentActivity() {
         usbManager.refreshSync()
         if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
             lifecycleScope.launch { usbManager.probePrinter() }
+        }
+        if (phoneIp != null) {
+            triggerShrikeDiscovery(userInitiated = false)
         }
     }
 
@@ -433,12 +485,57 @@ class MainActivity : ComponentActivity() {
                 } else {
                     usbManager.snapshot.value
                 }
+                val usbReady = snap.usbAttached && snap.permissionGranted
+                val useShrikeWifi = when (printOptions.transport) {
+                    TransportPreference.SHRIKE_WIFI -> true
+                    TransportPreference.AUTO -> !usbReady
+                    else -> false
+                }
+
+                if (useShrikeWifi) {
+                    val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                    val shrike = (if (targetHost.isNotBlank()) LanDiscovery.probeShrike(targetHost) else null)
+                        ?: LanDiscovery.discoverShrikeBridge(this@MainActivity, preferredHost = targetHost)
+                    if (shrike == null) {
+                        recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
+                        return@launch
+                    }
+                    shrikeBridge = shrike
+                    if (!shrike.printerConnected) {
+                        recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Plug Canon G2770 into Shrike-Fi POWER port")))
+                        return@launch
+                    }
+                    if (shrike.ifaceProto != 4) {
+                        printProgress = PrintProgressUi(true, 0.5f, "Printing nozzle check via Shrike-Fi...")
+                        val hwRes = ShrikeWifiClient.runHardwareNozzleCheck(shrike) { usbManager.log(it) }
+                        if (hwRes.isSuccess) {
+                            recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, hwRes)
+                            return@launch
+                        }
+                        usbManager.log("Shrike hardware nozzle fallback: ${hwRes.exceptionOrNull()?.message}")
+                    }
+                    printProgress = PrintProgressUi(true, 0.3f, "Preparing test page...")
+                    encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, testOptions, 600)
+                    val res = ShrikeWifiClient.printPwgJob(
+                        status = shrike,
+                        jobTitle = "G2770 Nozzle Check",
+                        pwgFile = encoded.combinedPwgFile,
+                        pageFiles = encoded.perPagePwgFiles,
+                        options = testOptions,
+                        cancelFlag = cancelFlag,
+                        onLog = { usbManager.log(it) }
+                    ) { sent, total, lbl ->
+                        val frac = if (total > 0) 0.3f + 0.7f * (sent.toFloat() / total) else 0.5f
+                        printProgress = PrintProgressUi(true, frac, lbl)
+                    }
+                    recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), encoded.combinedPwgFile.length(), res)
+                    return@launch
+                }
 
                 // Prefer Canon's built-in firmware nozzle check command on USB IVEC (prints exact Canon grid)
                 if (printOptions.transport != TransportPreference.IPP_USB &&
                     printOptions.transport != TransportPreference.CLOUD_BRIDGE &&
-                    snap.usbAttached &&
-                    snap.permissionGranted &&
+                    usbReady &&
                     snap.supportsCanonIvec
                 ) {
                     printProgress = PrintProgressUi(true, 0.5f, "Printing nozzle check...")
@@ -512,7 +609,32 @@ class MainActivity : ComponentActivity() {
                 } else {
                     usbManager.snapshot.value
                 }
-                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
+                val usbReady = snap.usbAttached && snap.permissionGranted
+                val useShrikeWifi = when (printOptions.transport) {
+                    TransportPreference.SHRIKE_WIFI -> true
+                    TransportPreference.AUTO -> !usbReady && (shrikeBridge?.printerConnected == true || bridgeSettings.shrikeHost.isNotBlank())
+                    else -> false
+                }
+
+                val targetShrike = if (useShrikeWifi) {
+                    val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+                    val probed = (if (targetHost.isNotBlank()) LanDiscovery.probeShrike(targetHost) else null)
+                        ?: LanDiscovery.discoverShrikeBridge(this@MainActivity, preferredHost = targetHost)
+                    if (probed == null) {
+                        recordHistory(doc.displayName, printOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
+                        return@launch
+                    }
+                    shrikeBridge = probed
+                    if (!probed.printerConnected) {
+                        recordHistory(doc.displayName, printOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Canon G2770 not detected on Shrike-Fi POWER port")))
+                        return@launch
+                    }
+                    probed
+                } else {
+                    null
+                }
+
+                val effectiveDpi = if (targetShrike != null) 600 else DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
                 encoded = DocumentPrintPipeline.encodeDocumentToPwg(
                     context = this@MainActivity,
                     uri = uri,
@@ -524,17 +646,33 @@ class MainActivity : ComponentActivity() {
                     printProgress = PrintProgressUi(true, 0.3f, status)
                 }
 
-                val res = usbManager.printPwgJobFile(
-                    jobTitle = doc.displayName,
-                    pwgFile = encoded.combinedPwgFile,
-                    pageFiles = encoded.perPagePwgFiles,
-                    options = printOptions,
-                    cancelFlag = cancelFlag
-                ) { sent, total, lbl ->
-                    val frac = if (total > 0) 0.35f + 0.65f * (sent.toFloat() / total) else 0.5f
-                    printProgress = PrintProgressUi(true, frac, lbl)
+                val res = if (targetShrike != null) {
+                    ShrikeWifiClient.printPwgJob(
+                        status = targetShrike,
+                        jobTitle = doc.displayName,
+                        pwgFile = encoded.combinedPwgFile,
+                        pageFiles = encoded.perPagePwgFiles,
+                        options = printOptions,
+                        cancelFlag = cancelFlag,
+                        onLog = { usbManager.log(it) }
+                    ) { sent, total, lbl ->
+                        val frac = if (total > 0) 0.35f + 0.65f * (sent.toFloat() / total) else 0.5f
+                        printProgress = PrintProgressUi(true, frac, lbl)
+                    }
+                } else {
+                    usbManager.printPwgJobFile(
+                        jobTitle = doc.displayName,
+                        pwgFile = encoded.combinedPwgFile,
+                        pageFiles = encoded.perPagePwgFiles,
+                        options = printOptions,
+                        cancelFlag = cancelFlag
+                    ) { sent, total, lbl ->
+                        val frac = if (total > 0) 0.35f + 0.65f * (sent.toFloat() / total) else 0.5f
+                        printProgress = PrintProgressUi(true, frac, lbl)
+                    }
                 }
-                recordHistory(doc.displayName, printOptions, encoded.combinedPwgFile.length(), res)
+                val usedTransport = if (targetShrike != null) TransportPreference.SHRIKE_WIFI else printOptions.transport
+                recordHistory(doc.displayName, printOptions.copy(transport = usedTransport), encoded.combinedPwgFile.length(), res)
                 if (res.isSuccess && doc.isPdf && printOptions.pageSet == PageSet.ODD) {
                     val oddPages = runCatching {
                         PageSelector.selectZeroBasedPages(doc.pageCount, printOptions.pageRanges, PageSet.ODD, PageOrder.NORMAL)
@@ -590,6 +728,48 @@ class MainActivity : ComponentActivity() {
         return uri.lastPathSegment ?: "document"
     }
 
+    private fun triggerShrikeDiscovery(userInitiated: Boolean) {
+        if (isScanningShrike) return
+        val netInfo = LanDiscovery.inspectPhoneNetwork()
+        phoneIp = netInfo.phoneIp
+        if (netInfo.subnetPrefix == null && bridgeSettings.shrikeHost.isBlank()) {
+            if (userInitiated) {
+                shrikeNote = "Connect to Wi-Fi to search"
+            }
+            return
+        }
+        isScanningShrike = true
+        shrikeNote = "Searching Wi-Fi for Shrike-Fi..."
+        lifecycleScope.launch {
+            try {
+                val found = LanDiscovery.discoverShrikeBridge(
+                    context = this@MainActivity,
+                    preferredHost = bridgeSettings.shrikeHost.trim()
+                )
+                if (found != null) {
+                    shrikeBridge = found
+                    if (found.host != bridgeSettings.shrikeHost) {
+                        saveSettings(bridgeSettings.copy(shrikeHost = found.host), showMessage = false)
+                    }
+                    shrikeNote = if (found.printerConnected) {
+                        "Shrike-Fi ${found.host} · ${found.printerName} ready"
+                    } else {
+                        "Shrike-Fi ${found.host} online · waiting for printer on POWER port"
+                    }
+                } else {
+                    shrikeBridge = null
+                    shrikeNote = if (userInitiated) {
+                        "No Shrike-Fi found on ${netInfo.subnetPrefix ?: "LAN"}"
+                    } else {
+                        null
+                    }
+                }
+            } finally {
+                isScanningShrike = false
+            }
+        }
+    }
+
     private fun triggerLanScan(userInitiated: Boolean) {
         if (isScanningServer) return
         val netInfo = LanDiscovery.inspectPhoneNetwork()
@@ -634,6 +814,7 @@ class MainActivity : ComponentActivity() {
         val rawWs = if (hasCustomUrls) prefs.getString("ws_url", "").orEmpty() else ""
         val rawHttp = if (hasCustomUrls) prefs.getString("http_url", "").orEmpty() else ""
         bridgeSettings = BridgeSettingsUi(
+            shrikeHost = prefs.getString("shrike_host", "") ?: "",
             wsUrl = rawWs,
             deviceId = prefs.getString("device_id", "printer-1") ?: "printer-1",
             deviceToken = prefs.getString("device_token", "") ?: "",
@@ -647,6 +828,7 @@ class MainActivity : ComponentActivity() {
         bridgeSettings = newSettings
         prefs.edit()
             .putBoolean("user_configured_urls", true)
+            .putString("shrike_host", newSettings.shrikeHost.trim())
             .putString("ws_url", newSettings.wsUrl.trim())
             .putString("device_id", newSettings.deviceId.trim())
             .putString("device_token", newSettings.deviceToken.trim())

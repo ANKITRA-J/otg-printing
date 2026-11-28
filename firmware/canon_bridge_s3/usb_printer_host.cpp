@@ -11,6 +11,7 @@ UsbPrinterHost::UsbPrinterHost()
       _pendingDebugNotify(false),
       _ifaceNum(0),
       _altSetting(0),
+      _ifaceProto(0),
       _epOutAddr(0),
       _epInAddr(0),
       _epOutMps(64),
@@ -77,6 +78,7 @@ bool UsbPrinterHost::isConnected() const { return _connected; }
 String UsbPrinterHost::vidPid() const { return _vidPid; }
 String UsbPrinterHost::ieee1284Id() const { return _ieee1284; }
 String UsbPrinterHost::descriptorSummary() const { return _descSummary; }
+uint8_t UsbPrinterHost::ifaceProto() const { return _ifaceProto; }
 String UsbPrinterHost::usbDebug() const {
     portENTER_CRITICAL(&_debugMux);
     String copy = _usbDebug;
@@ -257,8 +259,10 @@ void UsbPrinterHost::handleNewDevice(uint8_t devAddr) {
     summary += line;
 
     bool foundPrinter = false;
+    int bestScore = -1;
     uint8_t chosenIface = 0;
     uint8_t chosenAlt = 0;
+    uint8_t chosenProto = 0;
     uint8_t chosenEpOut = 0;
     uint8_t chosenEpIn = 0;
     uint16_t chosenOutMps = 64;
@@ -274,10 +278,25 @@ void UsbPrinterHost::handleNewDevice(uint8_t devAddr) {
 
     auto commitCandidate = [&]() {
         if (curIntf && curIsPrinter && candOut != 0) {
-            if (!foundPrinter || (curIntf->bAlternateSetting == 0 && candIn != 0)) {
+            int score = 0;
+            if (curIntf->bInterfaceProtocol == USB_PRINTER_PROTO_BIDIR && candIn != 0) {
+                score = 40;
+            } else if (curIntf->bInterfaceProtocol == USB_PRINTER_PROTO_IPP && candIn != 0) {
+                score = 30;
+            } else if (candIn != 0) {
+                score = 20;
+            } else {
+                score = 10;
+            }
+            if (curIntf->bAlternateSetting == 0) {
+                score += 5;
+            }
+            if (!foundPrinter || score > bestScore) {
                 foundPrinter = true;
+                bestScore = score;
                 chosenIface = curIntf->bInterfaceNumber;
                 chosenAlt = curIntf->bAlternateSetting;
+                chosenProto = curIntf->bInterfaceProtocol;
                 chosenEpOut = candOut;
                 chosenEpIn = candIn;
                 chosenOutMps = candOutMps;
@@ -349,6 +368,7 @@ void UsbPrinterHost::handleNewDevice(uint8_t devAddr) {
 
     _ifaceNum = chosenIface;
     _altSetting = chosenAlt;
+    _ifaceProto = chosenProto;
     _epOutAddr = chosenEpOut;
     _epInAddr = chosenEpIn;
     _epOutMps = chosenOutMps;
@@ -362,8 +382,8 @@ void UsbPrinterHost::handleNewDevice(uint8_t devAddr) {
         _pendingCleanup = true;
         return;
     }
-    Serial.printf("[USB] Claimed Printer IF#%u alt=%u OUT=0x%02x (mps=%u) IN=0x%02x (mps=%u)\n",
-                  _ifaceNum, _altSetting, _epOutAddr, _epOutMps, _epInAddr, _epInMps);
+    Serial.printf("[USB] Claimed Printer IF#%u alt=%u proto=%u OUT=0x%02x (mps=%u) IN=0x%02x (mps=%u)\n",
+                  _ifaceNum, _altSetting, _ifaceProto, _epOutAddr, _epOutMps, _epInAddr, _epInMps);
 
     if (!_ctrlXfer && usb_host_transfer_alloc(1024, 0, &_ctrlXfer) != ESP_OK) {
         Serial.println("[USB] Control transfer allocation failed");
@@ -453,6 +473,7 @@ void UsbPrinterHost::finalizeCleanup() {
 
     _ifaceNum = 0;
     _altSetting = 0;
+    _ifaceProto = 0;
     _epOutAddr = 0;
     _epInAddr = 0;
     _vid = 0;

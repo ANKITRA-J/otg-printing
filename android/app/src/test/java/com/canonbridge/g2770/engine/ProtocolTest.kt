@@ -1,5 +1,6 @@
 package com.canonbridge.g2770.engine
 
+import com.canonbridge.g2770.bridge.LanDiscovery
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.MediaType
 import com.canonbridge.g2770.model.PaperSize
@@ -11,6 +12,9 @@ import com.canonbridge.g2770.render.DocumentPrintPipeline
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -111,5 +115,44 @@ class ProtocolTest {
                 fastOpts.copy(transport = TransportPreference.CANON_IVEC)
             )
         )
+        assertEquals(
+            600,
+            DocumentPrintPipeline.resolveEncodeDpi(
+                PrinterSnapshot(ippVerified = true, supportedResolutions = listOf(300, 600)),
+                fastOpts.copy(transport = TransportPreference.SHRIKE_WIFI)
+            )
+        )
+    }
+
+    @Test
+    fun `lan discovery parses shrike healthz payload and ignores non-shrike servers`() {
+        val shrikeJson = """
+            {
+              "ok": true,
+              "service": "canon-g2770-shrike",
+              "fw_version": "1.1.0-shrike-fi",
+              "device_id": "device1",
+              "ip": "192.168.1.12",
+              "rssi": -41,
+              "stream_port": 9102,
+              "printer_connected": true,
+              "usb_vid_pid": "04a9:18f5",
+              "iface_proto": 2,
+              "device_id_str": "MFG:Canon;MDL:G2070 series;",
+              "paper_empty": false,
+              "port_error": false
+            }
+        """.trimIndent()
+        val parsed = LanDiscovery.parseShrikeHealthJson("192.168.1.12", 9101, shrikeJson)
+        assertNotNull(parsed)
+        assertEquals("192.168.1.12", parsed!!.host)
+        assertEquals(9102, parsed.streamPort)
+        assertTrue(parsed.printerConnected)
+        assertEquals(2, parsed.ifaceProto)
+        assertEquals("Canon G2070 series", parsed.printerName)
+        assertFalse(parsed.paperEmpty)
+
+        val relayJson = """{"ok": true, "service": "relay"}"""
+        assertNull(LanDiscovery.parseShrikeHealthJson("192.168.1.6", 9101, relayJson))
     }
 }

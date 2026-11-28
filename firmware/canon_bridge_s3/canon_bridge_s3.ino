@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
@@ -13,6 +15,24 @@ namespace {
 Preferences prefs;
 UsbPrinterHost printerHost;
 BridgeWsClient wsClient;
+WebServer lanHttpServer(BRIDGE_LAN_HTTP_PORT);
+WiFiServer lanStreamServer(BRIDGE_LAN_STREAM_PORT);
+WiFiClient lanClient;
+
+constexpr uint8_t LAN_OP_DATA       = 0x01;
+constexpr uint8_t LAN_OP_END        = 0x02;
+constexpr uint8_t LAN_OP_DONE       = 0x03;
+constexpr uint8_t LAN_OP_USB_IN     = 0x04;
+constexpr uint8_t LAN_OP_ERROR      = 0x05;
+constexpr uint8_t LAN_OP_SOFT_RESET = 0x06;
+constexpr uint8_t LAN_OP_FLUSH_IN   = 0x07;
+
+enum LanRxState {
+    LAN_WAIT_HDR = 0,
+    LAN_RECV_PAYLOAD = 1,
+    LAN_WAIT_USB_DRAIN = 2,
+    LAN_DRAIN_BULK_IN = 3
+};
 
 struct BridgeConfig {
     String wifiSsid;
@@ -27,12 +47,32 @@ struct BridgeConfig {
 constexpr size_t WS_CTRL_BUF_SIZE = 1024;
 uint8_t wsCtrlBuf[WS_CTRL_BUF_SIZE + 1];
 
-// Active job state
+// Active WebSocket relay job state
 bool jobActive = false;
 bool pendingJobEnd = false;
 String activeJobId;
 uint32_t nextQueueSeq = 0;
 uint32_t jobBytesReceived = 0;
+
+// Direct LAN Wi-Fi streaming job state (port 9102)
+bool lanServersStarted = false;
+bool mdnsStarted = false;
+bool lanJobActive = false;
+bool lanFlushOnly = false;
+LanRxState lanState = LAN_WAIT_HDR;
+uint8_t lanHdr[5];
+size_t lanHdrPos = 0;
+uint8_t lanCurOp = 0;
+uint32_t lanCurLen = 0;
+uint32_t lanPayOff = 0;
+int lanUsbSlot = -1;
+uint8_t *lanUsbBuf = nullptr;
+size_t lanUsbCap = 0;
+uint32_t lanBytesSent = 0;
+uint32_t lanDrainStartMs = 0;
+uint32_t lanLastActivityMs = 0;
+volatile bool lanUsbFailed = false;
+String lanUsbErrDetail;
 
 // Timing & status flags
 volatile bool pendingStatusUpdate = false;
@@ -45,6 +85,66 @@ uint32_t lastServerActivityMs = 0;
 uint32_t lastLedMs = 0;
 bool ledState = false;
 String serialLine;
+
+bool isRelayConfigured() {
+    if (cfg.wsUrl.length() == 0) return false;
+    if (cfg.wsUrl.equalsIgnoreCase("off") || cfg.wsUrl.equalsIgnoreCase("none")) return false;
+    return true;
+}
+
+void sendLanFrame(uint8_t op, const uint8_t *payload, uint32_t len) {
+    if (!lanClient || !lanClient.connected()) return;
+    uint8_t hdr[5] = {
+        op,
+        static_cast<uint8_t>((len >> 24) & 0xFF),
+        static_cast<uint8_t>((len >> 16) & 0xFF),
+        static_cast<uint8_t>((len >> 8) & 0xFF),
+        static_cast<uint8_t>(len & 0xFF)
+    };
+    lanClient.write(hdr, sizeof(hdr));
+    if (payload && len > 0) {
+        size_t off = 0;
+        while (off < len && lanClient.connected()) {
+            size_t wrote = lanClient.write(payload + off, len - off);
+            if (wrote == 0) break;
+            off += wrote;
+        }
+    }
+}
+
+void sendLanErrorAndClose(const char *msg) {
+    const char *text = msg ? msg : "Bridge USB error";
+    sendLanFrame(LAN_OP_ERROR, reinterpret_cast<const uint8_t *>(text), strlen(text));
+    delay(20);
+    if (lanUsbSlot >= 0) {
+        printerHost.abortOutSlot(lanUsbSlot);
+        lanUsbSlot = -1;
+    }
+    if (lanClient) lanClient.stop();
+    lanJobActive = false;
+    lanFlushOnly = false;
+    lanState = LAN_WAIT_HDR;
+    lanHdrPos = 0;
+    lanPayOff = 0;
+    lanUsbFailed = false;
+    lanUsbErrDetail = "";
+}
+
+void resetLanSession() {
+    if (lanUsbSlot >= 0) {
+        printerHost.abortOutSlot(lanUsbSlot);
+        lanUsbSlot = -1;
+    }
+    if (lanClient) lanClient.stop();
+    lanJobActive = false;
+    lanFlushOnly = false;
+    lanState = LAN_WAIT_HDR;
+    lanHdrPos = 0;
+    lanPayOff = 0;
+    lanBytesSent = 0;
+    lanUsbFailed = false;
+    lanUsbErrDetail = "";
+}
 
 void loadConfig() {
     prefs.begin("canon_bridge", false);
@@ -67,10 +167,21 @@ void onPrinterStatusChange(bool connected, const String &vidPid, const String &i
         pendingJobEnd = false;
         activeJobId = "";
     }
+    if (!connected && lanJobActive) {
+        lanUsbFailed = true;
+        lanUsbErrDetail = "Printer disconnected mid-job";
+    }
 }
 
 void onBulkOutDone(uint32_t seq, uint32_t bytesSent, bool ok, const char *errDetail, void *ctx) {
     (void)ctx;
+    if (lanJobActive) {
+        if (!ok) {
+            lanUsbFailed = true;
+            lanUsbErrDetail = errDetail ? String(errDetail) : "USB Bulk OUT failed";
+        }
+        return;
+    }
     if (!jobActive || !wsClient.isConnected()) return;
     if (!ok) {
         wsClient.sendText(buildErrorJson("usb_write_failed", errDetail ? errDetail : "USB Bulk OUT failed", activeJobId));
@@ -85,19 +196,115 @@ void onBulkOutDone(uint32_t seq, uint32_t bytesSent, bool ok, const char *errDet
 
 void updateStatusLed() {
     uint32_t now = millis();
-    uint32_t intervalMs = 800;
-    if (jobActive) {
-        intervalMs = 80;
-    } else if (wsClient.isConnected() && printerHost.isConnected()) {
-        digitalWrite(SHRIKE_MCU_LED_PIN, HIGH);
+    if (jobActive || lanJobActive) {
+        // Printing active: fast flicker
+        if (now - lastLedMs >= 80) {
+            lastLedMs = now;
+            ledState = !ledState;
+            digitalWrite(SHRIKE_MCU_LED_PIN, ledState ? HIGH : LOW);
+        }
         return;
-    } else if (wsClient.isConnected()) {
-        intervalMs = 400;
     }
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    bool prnOk = printerHost.isConnected();
+    if (prnOk && wifiOk) {
+        // Ready on Wi-Fi with printer detected: solid ON
+        digitalWrite(SHRIKE_MCU_LED_PIN, HIGH);
+        ledState = true;
+        return;
+    }
+    if (prnOk && !wifiOk) {
+        // Printer detected, still waiting for Wi-Fi: long ON pulse (1200ms ON / 200ms OFF)
+        uint32_t phase = now % 1400;
+        digitalWrite(SHRIKE_MCU_LED_PIN, (phase < 1200) ? HIGH : LOW);
+        return;
+    }
+    // Wi-Fi up waiting for printer (450ms) vs offline waiting for Wi-Fi (180ms)
+    uint32_t intervalMs = wifiOk ? 450 : 180;
     if (now - lastLedMs >= intervalMs) {
         lastLedMs = now;
         ledState = !ledState;
         digitalWrite(SHRIKE_MCU_LED_PIN, ledState ? HIGH : LOW);
+    }
+}
+
+String buildHealthJson() {
+    if (printerHost.isConnected() && lastPortStatus < 0) {
+        uint8_t st = 0;
+        if (printerHost.getPortStatus(&st)) {
+            lastPortStatus = static_cast<int>(st);
+        }
+    }
+    StaticJsonDocument<1024> doc;
+    doc["ok"] = true;
+    doc["service"] = "canon-g2770-shrike";
+    doc["fw_version"] = BRIDGE_FW_VERSION;
+    doc["device_id"] = cfg.deviceId;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["rssi"] = WiFi.RSSI();
+    doc["stream_port"] = BRIDGE_LAN_STREAM_PORT;
+    doc["printer_connected"] = printerHost.isConnected();
+    doc["usb_vid_pid"] = printerHost.vidPid();
+    doc["iface_proto"] = printerHost.ifaceProto();
+    if (printerHost.ieee1284Id().length() > 0) {
+        doc["device_id_str"] = printerHost.ieee1284Id();
+    }
+    if (printerHost.usbDebug().length() > 0) {
+        doc["usb_debug"] = printerHost.usbDebug();
+    }
+    if (printerHost.isConnected() && lastPortStatus >= 0) {
+        doc["port_status"] = lastPortStatus;
+        doc["paper_empty"] = ((lastPortStatus & 0x20) != 0);
+        doc["selected"] = ((lastPortStatus & 0x10) != 0);
+        doc["port_error"] = ((lastPortStatus & 0x08) == 0);
+    } else {
+        doc["paper_empty"] = false;
+        doc["selected"] = false;
+        doc["port_error"] = false;
+    }
+    doc["job_active"] = (jobActive || lanJobActive);
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+void startLanServersIfNeeded() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    if (!lanServersStarted) {
+        lanHttpServer.on("/healthz", HTTP_GET, []() {
+            lanHttpServer.send(200, "application/json", buildHealthJson());
+        });
+        lanHttpServer.on("/api/status", HTTP_GET, []() {
+            lanHttpServer.send(200, "application/json", buildHealthJson());
+        });
+        lanHttpServer.on("/api/reset", HTTP_POST, []() {
+            resetLanSession();
+            bool ok = printerHost.softReset();
+            StaticJsonDocument<128> doc;
+            doc["ok"] = ok;
+            String out;
+            serializeJson(doc, out);
+            lanHttpServer.send(ok ? 200 : 409, "application/json", out);
+        });
+        lanHttpServer.begin();
+        lanStreamServer.begin();
+        lanStreamServer.setNoDelay(true);
+        lanServersStarted = true;
+        Serial.printf("[LAN] Direct print server ready on http://%s:%u (stream :%u)\n",
+                      WiFi.localIP().toString().c_str(),
+                      BRIDGE_LAN_HTTP_PORT,
+                      BRIDGE_LAN_STREAM_PORT);
+    }
+    if (!mdnsStarted) {
+        if (MDNS.begin(BRIDGE_MDNS_HOST)) {
+            MDNS.setInstanceName("Canon G2770 Shrike Bridge");
+            MDNS.addService(BRIDGE_MDNS_SERVICE, "tcp", BRIDGE_LAN_HTTP_PORT);
+            MDNS.addServiceTxt(BRIDGE_MDNS_SERVICE, "tcp", "fw", BRIDGE_FW_VERSION);
+            MDNS.addServiceTxt(BRIDGE_MDNS_SERVICE, "tcp", "stream", String(BRIDGE_LAN_STREAM_PORT));
+            mdnsStarted = true;
+            Serial.printf("[MDNS] Advertising %s.local (_canonbridge._tcp:%u)\n",
+                          BRIDGE_MDNS_HOST, BRIDGE_LAN_HTTP_PORT);
+        }
     }
 }
 
@@ -153,8 +360,11 @@ void ensureWifiConnected() {
 }
 
 void ensureWsConnected() {
+    if (!isRelayConfigured()) {
+        if (wsClient.isConnected()) wsClient.disconnect();
+        return;
+    }
     if (WiFi.status() != WL_CONNECTED) return;
-    if (cfg.wsUrl.length() == 0) return;
 
     if (wsClient.isConnected()) {
         uint32_t now = millis();
@@ -306,13 +516,172 @@ void relayPrinterResponses() {
     uint8_t inBuf[512];
     size_t got = printerHost.readBulkIn(inBuf, sizeof(inBuf));
     while (got > 0) {
-        if (wsClient.isConnected()) {
+        if (lanJobActive) {
+            sendLanFrame(LAN_OP_USB_IN, inBuf, static_cast<uint32_t>(got));
+        } else if (wsClient.isConnected()) {
             wsClient.sendBinary(inBuf, got);
         } else {
             Serial.printf("[USB-IN] (%u bytes): %.*s\n", (unsigned)got, (int)got, reinterpret_cast<const char *>(inBuf));
         }
         got = printerHost.readBulkIn(inBuf, sizeof(inBuf));
     }
+}
+
+bool pollLanStream() {
+    bool work = false;
+    if (!lanJobActive && lanStreamServer.hasClient()) {
+        WiFiClient incoming = lanStreamServer.available();
+        if (incoming) {
+            if (!printerHost.isConnected()) {
+                lanClient = incoming;
+                lanClient.setNoDelay(true);
+                sendLanErrorAndClose("Printer not connected on Shrike-Fi POWER port");
+                return true;
+            }
+            if (jobActive) {
+                lanClient = incoming;
+                lanClient.setNoDelay(true);
+                sendLanErrorAndClose("Printer busy with relay job");
+                return true;
+            }
+            lanClient = incoming;
+            lanClient.setNoDelay(true);
+            lanJobActive = true;
+            lanFlushOnly = false;
+            lanState = LAN_WAIT_HDR;
+            lanHdrPos = 0;
+            lanPayOff = 0;
+            lanUsbSlot = -1;
+            lanBytesSent = 0;
+            lanUsbFailed = false;
+            lanUsbErrDetail = "";
+            lanLastActivityMs = millis();
+            Serial.printf("[LAN] Client connected from %s\n", lanClient.remoteIP().toString().c_str());
+            work = true;
+        }
+    }
+    if (!lanJobActive) return work;
+
+    if (lanUsbFailed) {
+        sendLanErrorAndClose(lanUsbErrDetail.length() > 0 ? lanUsbErrDetail.c_str() : "USB Bulk OUT failed");
+        return true;
+    }
+
+    if (millis() - lanLastActivityMs > BRIDGE_USB_WRITE_TIMEOUT_MS) {
+        Serial.println("[LAN] Print stream timeout");
+        sendLanErrorAndClose("Print stream timed out");
+        return true;
+    }
+
+    if (lanState == LAN_WAIT_USB_DRAIN) {
+        if (printerHost.pendingOutCount() == 0) {
+            lanDrainStartMs = millis();
+            lanState = LAN_DRAIN_BULK_IN;
+            work = true;
+        }
+        return work;
+    }
+
+    if (lanState == LAN_DRAIN_BULK_IN) {
+        uint32_t waitMs = lanFlushOnly ? 120 : 250;
+        if (millis() - lanDrainStartMs >= waitMs) {
+            if (lanFlushOnly) {
+                sendLanFrame(LAN_OP_DONE, nullptr, 0);
+                lanState = LAN_WAIT_HDR;
+                lanLastActivityMs = millis();
+            } else {
+                Serial.printf("[LAN] Job completed bytes=%lu\n", (unsigned long)lanBytesSent);
+                sendLanFrame(LAN_OP_DONE, nullptr, 0);
+                lanState = LAN_WAIT_HDR;
+                lanBytesSent = 0;
+                lanLastActivityMs = millis();
+            }
+            work = true;
+        }
+        return work;
+    }
+
+    if (lanState == LAN_RECV_PAYLOAD) {
+        if (lanUsbSlot < 0) {
+            lanUsbSlot = printerHost.acquireOutSlot(&lanUsbBuf, &lanUsbCap);
+            if (lanUsbSlot < 0) {
+                // Backpressure: pause socket reads so LWIP TCP window throttles sender cleanly
+                return work;
+            }
+        }
+        while (lanPayOff < lanCurLen && lanClient.available() > 0) {
+            size_t avail = static_cast<size_t>(lanClient.available());
+            size_t rem = static_cast<size_t>(lanCurLen - lanPayOff);
+            int got = lanClient.read(lanUsbBuf + lanPayOff, avail < rem ? avail : rem);
+            if (got <= 0) break;
+            lanPayOff += static_cast<uint32_t>(got);
+            lanLastActivityMs = millis();
+            work = true;
+        }
+        if (lanPayOff == lanCurLen) {
+            if (!printerHost.submitOutSlot(lanUsbSlot, lanCurLen, nextQueueSeq++)) {
+                sendLanErrorAndClose("USB Bulk OUT async submit failed");
+                return true;
+            }
+            lanBytesSent += lanCurLen;
+            lanUsbSlot = -1;
+            lanHdrPos = 0;
+            lanPayOff = 0;
+            lanState = LAN_WAIT_HDR;
+            printerHost.poll();
+            work = true;
+        }
+    }
+
+    while (lanJobActive && lanState == LAN_WAIT_HDR && lanClient.available() > 0) {
+        int b = lanClient.read();
+        if (b < 0) break;
+        lanHdr[lanHdrPos++] = static_cast<uint8_t>(b);
+        lanLastActivityMs = millis();
+        work = true;
+        if (lanHdrPos == 5) {
+            lanCurOp = lanHdr[0];
+            lanCurLen = (static_cast<uint32_t>(lanHdr[1]) << 24) |
+                        (static_cast<uint32_t>(lanHdr[2]) << 16) |
+                        (static_cast<uint32_t>(lanHdr[3]) << 8) |
+                        static_cast<uint32_t>(lanHdr[4]);
+            if (lanCurOp == LAN_OP_DATA) {
+                if (lanCurLen > BRIDGE_MAX_CHUNK_BYTES) {
+                    sendLanErrorAndClose("Chunk exceeds USB DMA buffer limit");
+                    return true;
+                }
+                if (lanCurLen == 0) {
+                    lanHdrPos = 0;
+                } else {
+                    lanPayOff = 0;
+                    lanUsbSlot = -1;
+                    lanState = LAN_RECV_PAYLOAD;
+                }
+            } else if (lanCurOp == LAN_OP_END) {
+                lanFlushOnly = false;
+                lanState = LAN_WAIT_USB_DRAIN;
+                lanHdrPos = 0;
+                break;
+            } else if (lanCurOp == LAN_OP_FLUSH_IN) {
+                lanFlushOnly = true;
+                lanState = LAN_WAIT_USB_DRAIN;
+                lanHdrPos = 0;
+                break;
+            } else if (lanCurOp == LAN_OP_SOFT_RESET) {
+                printerHost.softReset();
+                lanHdrPos = 0;
+            } else {
+                sendLanErrorAndClose("Unsupported LAN frame opcode");
+                return true;
+            }
+        }
+    }
+
+    if (lanJobActive && !lanClient.connected() && lanClient.available() == 0) {
+        Serial.println("[LAN] Client disconnected");
+        resetLanSession();
+    }
+    return work;
 }
 
 void printHelp() {
@@ -325,7 +694,7 @@ void printHelp() {
     Serial.println("  raw_hex <hex_bytes>     - Send raw hex bytes to Bulk OUT (Phase 3 bench test)");
     Serial.println("  wifi <ssid> <pass>      - Save WiFi credentials to NVS");
     Serial.println("  scan                    - Scan nearby 2.4 GHz WiFi networks");
-    Serial.println("  server <ws_or_wss_url>  - Save WebSocket server URL to NVS");
+    Serial.println("  server <ws_url|off>     - Save WebSocket server URL or 'off' for local-only mode");
     Serial.println("  auth <dev_id> <token>   - Save device_id and token to NVS");
     Serial.println("  tls <verify|insecure>   - Set TLS certificate verification mode");
     Serial.println("  reboot                  - Restart ESP32-S3");
@@ -349,14 +718,23 @@ void handleSerialCommand(const String &cmdLine) {
                       cfg.wifiSsid.c_str(),
                       WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED",
                       WiFi.localIP().toString().c_str());
-        Serial.printf("Server URL: %s (tls_insecure=%s, connected=%s)\n",
-                      cfg.wsUrl.c_str(),
+        if (lanServersStarted) {
+            Serial.printf("LAN Direct: http://%s:%u (stream=%u, mDNS=%s.local)\n",
+                          WiFi.localIP().toString().c_str(),
+                          BRIDGE_LAN_HTTP_PORT, BRIDGE_LAN_STREAM_PORT, BRIDGE_MDNS_HOST);
+        }
+        Serial.printf("Relay URL: %s (tls_insecure=%s, connected=%s)\n",
+                      isRelayConfigured() ? cfg.wsUrl.c_str() : "off (Direct Wi-Fi mode)",
                       cfg.tlsInsecure ? "true" : "false",
                       wsClient.isConnected() ? "true" : "false");
         Serial.printf("Device ID: %s\n", cfg.deviceId.c_str());
-        Serial.printf("Printer: %s vid_pid=%s\n",
+        Serial.printf("Printer: %s vid_pid=%s proto=%u\n",
                       printerHost.isConnected() ? "CONNECTED" : "DISCONNECTED",
-                      printerHost.vidPid().c_str());
+                      printerHost.vidPid().c_str(),
+                      printerHost.ifaceProto());
+        if (printerHost.usbDebug().length() > 0) {
+            Serial.printf("USB Debug: %s\n", printerHost.usbDebug().c_str());
+        }
         if (printerHost.ieee1284Id().length() > 0) {
             Serial.printf("IEEE-1284: %s\n", printerHost.ieee1284Id().c_str());
         }
@@ -421,14 +799,21 @@ void handleSerialCommand(const String &cmdLine) {
         lastWifiAttemptMs = 0;
     } else if (cmd == "server") {
         if (rest.length() == 0) {
-            Serial.println("Usage: server <ws://... or wss://...>");
+            Serial.println("Usage: server <ws://... | wss://... | off>");
             return;
         }
-        cfg.wsUrl = rest;
-        prefs.putString("ws_url", cfg.wsUrl);
-        Serial.printf("Saved server URL=%s. Reconnecting...\n", cfg.wsUrl.c_str());
-        wsClient.disconnect();
-        lastWsAttemptMs = 0;
+        if (rest.equalsIgnoreCase("off") || rest.equalsIgnoreCase("none")) {
+            cfg.wsUrl = "";
+            prefs.putString("ws_url", "");
+            wsClient.disconnect();
+            Serial.println("Disabled outbound WS relay (Direct Wi-Fi mode active)");
+        } else {
+            cfg.wsUrl = rest;
+            prefs.putString("ws_url", cfg.wsUrl);
+            Serial.printf("Saved server URL=%s. Reconnecting...\n", cfg.wsUrl.c_str());
+            wsClient.disconnect();
+            lastWsAttemptMs = 0;
+        }
     } else if (cmd == "auth") {
         int sp2 = rest.indexOf(' ');
         if (sp2 < 0) {
@@ -500,9 +885,16 @@ void loop() {
     printerHost.poll();
     pollSerialCli();
     ensureWifiConnected();
+    startLanServersIfNeeded();
+    if (lanServersStarted) {
+        lanHttpServer.handleClient();
+        if (pollLanStream()) {
+            didWork = true;
+        }
+    }
     ensureWsConnected();
 
-    if (!jobActive && printerHost.isConnected() && wsClient.isConnected()) {
+    if (!jobActive && !lanJobActive && printerHost.isConnected()) {
         uint32_t now = millis();
         if (now - lastPortPollMs >= BRIDGE_PORT_STATUS_POLL_MS) {
             lastPortPollMs = now;

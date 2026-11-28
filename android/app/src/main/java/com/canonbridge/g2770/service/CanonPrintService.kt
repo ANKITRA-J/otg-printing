@@ -13,6 +13,8 @@ import android.printservice.PrintJob
 import android.printservice.PrintService
 import android.printservice.PrinterDiscoverySession
 import com.canonbridge.g2770.MainActivity
+import com.canonbridge.g2770.bridge.LanDiscovery
+import com.canonbridge.g2770.bridge.ShrikeWifiClient
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.PageOrder
 import com.canonbridge.g2770.model.PageSet
@@ -37,12 +39,16 @@ import kotlinx.coroutines.launch
 
 /**
  * Native Android System PrintService allowing Chrome, WhatsApp, Gallery, Files, and Drive
- * to print directly to the Canon PIXMA G2770 over USB-C OTG without leaving the source app.
+ * to print directly to the Canon PIXMA G2770 over USB-C OTG or wirelessly via Shrike-Fi.
  */
 class CanonPrintService : PrintService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var usbManager: UsbPrinterManager
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val prefs by lazy { getSharedPreferences("canon_bridge_prefs", MODE_PRIVATE) }
+
+    @Volatile
+    private var cachedShrike: LanDiscovery.ShrikeBridgeStatus? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -59,20 +65,25 @@ class CanonPrintService : PrintService() {
     override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession {
         return object : PrinterDiscoverySession() {
             private var observerJob: Job? = null
-            private val pid: PrinterId by lazy { generatePrinterId("canon-g2770-usb") }
+            private var shrikePollJob: Job? = null
+            private val pid: PrinterId by lazy { generatePrinterId("canon-g2770-bridge") }
 
-            private fun buildPrinterInfo(snap: PrinterSnapshot): PrinterInfo {
+            private fun buildPrinterInfo(
+                snap: PrinterSnapshot,
+                shrike: LanDiscovery.ShrikeBridgeStatus?
+            ): PrinterInfo {
+                val usbReady = snap.usbAttached && snap.permissionGranted && !snap.portError
+                val shrikeReady = shrike?.printerConnected == true && !shrike.portError
                 val status = when {
-                    snap.usbAttached && snap.permissionGranted && !snap.portError -> PrinterInfo.STATUS_IDLE
-                    snap.usbAttached && snap.permissionGranted -> PrinterInfo.STATUS_UNAVAILABLE
+                    usbReady || shrikeReady -> PrinterInfo.STATUS_IDLE
                     else -> PrinterInfo.STATUS_UNAVAILABLE
                 }
                 val description = when {
-                    !snap.usbAttached -> "Connect Canon G2770 with USB-C cable"
-                    !snap.permissionGranted -> "Tap to allow USB access in Canon G2770 Print"
-                    snap.paperEmpty -> "Load paper in rear tray"
-                    snap.portError -> "Check printer cable or cover"
-                    else -> "Ready to print"
+                    usbReady -> if (snap.paperEmpty) "Load paper in rear tray (USB-C)" else "Ready via USB-C"
+                    snap.usbAttached && !snap.permissionGranted -> "Tap to allow USB access in Canon G2770 Print"
+                    shrikeReady -> if (shrike?.paperEmpty == true) "Load paper in rear tray (Shrike-Fi)" else "Ready via Shrike-Fi (${shrike?.host})"
+                    shrike != null -> "Shrike-Fi ${shrike.host} online — plug G2770 into POWER port"
+                    else -> "Connect Canon G2770 (USB-C or Shrike-Fi Wi-Fi)"
                 }
                 val caps = PrinterCapabilitiesInfo.Builder(pid)
                     .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
@@ -89,15 +100,16 @@ class CanonPrintService : PrintService() {
                     .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
                     .build()
 
-                val builder = PrinterInfo.Builder(
-                    pid,
-                    snap.deviceName.ifBlank { "Canon PIXMA G2770 (USB-C)" },
-                    status
-                )
+                val name = when {
+                    snap.usbAttached -> snap.deviceName.ifBlank { "Canon PIXMA G2770 (USB-C)" }
+                    shrike != null -> "${shrike.printerName} (Wi-Fi)"
+                    else -> "Canon PIXMA G2770"
+                }
+                val builder = PrinterInfo.Builder(pid, name, status)
                     .setDescription(description)
                     .setCapabilities(caps)
 
-                if (!snap.usbAttached || !snap.permissionGranted) {
+                if (status != PrinterInfo.STATUS_IDLE) {
                     val launchIntent = Intent(this@CanonPrintService, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     }
@@ -115,19 +127,31 @@ class CanonPrintService : PrintService() {
 
             override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
                 usbManager.refreshSync()
-                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value)))
+                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value, cachedShrike)))
                 observerJob?.cancel()
                 observerJob = serviceScope.launch(Dispatchers.Main) {
                     usbManager.snapshot.collectLatest { snap ->
-                        addPrinters(listOf(buildPrinterInfo(snap)))
+                        addPrinters(listOf(buildPrinterInfo(snap, cachedShrike)))
                     }
                 }
                 if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
                     serviceScope.launch {
                         val updated = usbManager.probePrinter()
                         serviceScope.launch(Dispatchers.Main) {
-                            addPrinters(listOf(buildPrinterInfo(updated)))
+                            addPrinters(listOf(buildPrinterInfo(updated, cachedShrike)))
                         }
+                    }
+                }
+                shrikePollJob?.cancel()
+                shrikePollJob = serviceScope.launch {
+                    val savedHost = prefs.getString("shrike_host", "").orEmpty()
+                    val found = LanDiscovery.discoverShrikeBridge(applicationContext, preferredHost = savedHost)
+                    cachedShrike = found
+                    if (found != null && found.host != savedHost) {
+                        prefs.edit().putString("shrike_host", found.host).apply()
+                    }
+                    serviceScope.launch(Dispatchers.Main) {
+                        addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value, found)))
                     }
                 }
             }
@@ -135,18 +159,27 @@ class CanonPrintService : PrintService() {
             override fun onStopPrinterDiscovery() {
                 observerJob?.cancel()
                 observerJob = null
+                shrikePollJob?.cancel()
+                shrikePollJob = null
             }
 
             override fun onValidatePrinters(printerIds: List<PrinterId>) {
                 usbManager.refreshSync()
-                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value)))
+                addPrinters(listOf(buildPrinterInfo(usbManager.snapshot.value, cachedShrike)))
             }
 
             override fun onStartPrinterStateTracking(printerId: PrinterId) {
                 serviceScope.launch {
-                    val updated = usbManager.probePrinter()
+                    val usbUpdated = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
+                        usbManager.probePrinter()
+                    } else {
+                        usbManager.snapshot.value
+                    }
+                    val savedHost = cachedShrike?.host ?: prefs.getString("shrike_host", "").orEmpty()
+                    val shrikeUpdated = if (savedHost.isNotBlank()) LanDiscovery.probeShrike(savedHost) else null
+                    cachedShrike = shrikeUpdated ?: cachedShrike
                     serviceScope.launch(Dispatchers.Main) {
-                        addPrinters(listOf(buildPrinterInfo(updated)))
+                        addPrinters(listOf(buildPrinterInfo(usbUpdated, cachedShrike)))
                     }
                 }
             }
@@ -155,7 +188,9 @@ class CanonPrintService : PrintService() {
 
             override fun onDestroy() {
                 observerJob?.cancel()
+                shrikePollJob?.cancel()
                 observerJob = null
+                shrikePollJob = null
             }
         }
     }
@@ -163,7 +198,14 @@ class CanonPrintService : PrintService() {
     override fun onRequestCancelPrintJob(printJob: PrintJob) {
         val key = printJob.id.toString()
         cancelFlags[key]?.set(true)
-        serviceScope.launch { usbManager.sendSoftReset() }
+        serviceScope.launch {
+            if (usbManager.snapshot.value.usbAttached) {
+                usbManager.sendSoftReset()
+            } else {
+                val host = cachedShrike?.host ?: prefs.getString("shrike_host", "").orEmpty()
+                if (host.isNotBlank()) ShrikeWifiClient.sendSoftReset(host)
+            }
+        }
         printJob.cancel()
     }
 
@@ -202,12 +244,32 @@ class CanonPrintService : PrintService() {
                 }
                 docFd.close()
 
-                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
+                val usbReady = usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted
+                val snap = if (usbReady && !usbManager.snapshot.value.probed) {
                     usbManager.probePrinter()
                 } else {
                     usbManager.snapshot.value
                 }
-                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, opts)
+
+                val shrike = if (!usbReady) {
+                    val preferred = cachedShrike?.host ?: prefs.getString("shrike_host", "").orEmpty()
+                    val resolved = (if (preferred.isNotBlank()) LanDiscovery.probeShrike(preferred) else null)
+                        ?: LanDiscovery.discoverShrikeBridge(applicationContext, preferredHost = preferred)
+                    cachedShrike = resolved
+                    resolved
+                } else {
+                    null
+                }
+
+                if (!usbReady && (shrike == null || !shrike.printerConnected)) {
+                    printJob.fail(
+                        if (shrike == null) "Connect USB-C cable or Shrike-Fi on Wi-Fi"
+                        else "Plug Canon G2770 into Shrike-Fi POWER port"
+                    )
+                    return@launch
+                }
+
+                val effectiveDpi = if (usbReady) DocumentPrintPipeline.resolveEncodeDpi(snap, opts) else 600
                 val encoded = DocumentPrintPipeline.encodeDocumentToPwg(
                     context = applicationContext,
                     uri = Uri.fromFile(tempPdf),
@@ -218,21 +280,37 @@ class CanonPrintService : PrintService() {
                 ) {}
 
                 try {
-                    val res = usbManager.printPwgJobFile(
-                        jobTitle = info.label.ifBlank { "Android Print" },
-                        pwgFile = encoded.combinedPwgFile,
-                        pageFiles = encoded.perPagePwgFiles,
-                        options = opts,
-                        cancelFlag = cancelFlag
-                    ) { sent, total, _ ->
-                        if (total > 0) {
-                            printJob.setProgress((sent.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                    val res = if (usbReady) {
+                        usbManager.printPwgJobFile(
+                            jobTitle = info.label.ifBlank { "Android Print" },
+                            pwgFile = encoded.combinedPwgFile,
+                            pageFiles = encoded.perPagePwgFiles,
+                            options = opts,
+                            cancelFlag = cancelFlag
+                        ) { sent, total, _ ->
+                            if (total > 0) {
+                                printJob.setProgress((sent.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                            }
+                        }
+                    } else {
+                        ShrikeWifiClient.printPwgJob(
+                            status = shrike!!,
+                            jobTitle = info.label.ifBlank { "Android Print" },
+                            pwgFile = encoded.combinedPwgFile,
+                            pageFiles = encoded.perPagePwgFiles,
+                            options = opts,
+                            cancelFlag = cancelFlag,
+                            onLog = { usbManager.log(it) }
+                        ) { sent, total, _ ->
+                            if (total > 0) {
+                                printJob.setProgress((sent.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                            }
                         }
                     }
                     if (res.isSuccess) {
                         printJob.complete()
                     } else {
-                        printJob.fail(res.exceptionOrNull()?.message ?: "USB print failed")
+                        printJob.fail(res.exceptionOrNull()?.message ?: "Print failed")
                     }
                 } finally {
                     encoded.cleanup()

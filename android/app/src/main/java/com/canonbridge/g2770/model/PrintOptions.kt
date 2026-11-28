@@ -81,6 +81,7 @@ enum class TransportPreference(val label: String) {
     AUTO("Automatic"),
     IPP_USB("Standard IPP"),
     CANON_IVEC("Canon Direct"),
+    SHRIKE_WIFI("Shrike-Fi Wi-Fi"),
     CLOUD_BRIDGE("Remote Server")
 }
 
