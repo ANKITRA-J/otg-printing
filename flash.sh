@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREBUILT_DIR="$ROOT_DIR/firmware/prebuilt"
-DEFAULT_APK="$(ls -1t "$ROOT_DIR"/releases/CanonG2770Print-v*.apk 2>/dev/null | head -n 1 || true)"
+DEFAULT_APK="$(ls -1t "$ROOT_DIR"/releases/CanonG2770Print-v*.apk 2>/dev/null | grep -v -- '-debug\.apk$' | head -n 1 || true)"
 
 PORT=""
 WIFI_SSID=""
@@ -175,8 +175,9 @@ try:
                     sys.stdout.flush()
                     buf.extend(chunk)
                     text = buf.decode("utf-8", errors="replace")
-                    if any(tok in text for tok in stop_tokens):
-                        return text
+                    for tok in stop_tokens:
+                        if tok in text and "\n" in text.split(tok, 1)[1]:
+                            return text
         return buf.decode("utf-8", errors="replace")
 
     def send_cmd(line):
