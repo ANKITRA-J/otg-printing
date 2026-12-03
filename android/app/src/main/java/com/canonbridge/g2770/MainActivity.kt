@@ -333,9 +333,10 @@ class MainActivity : ComponentActivity() {
                 },
                 onConfirmEvenStep = {
                     showDuplexDialog = false
+                    val pass2Order = if (printOptions.pageOrder == PageOrder.REVERSE) PageOrder.NORMAL else PageOrder.REVERSE
                     printOptions = printOptions.copy(
                         pageSet = PageSet.EVEN,
-                        pageOrder = PageOrder.REVERSE
+                        pageOrder = pass2Order
                     )
                     startPrintJob()
                 },

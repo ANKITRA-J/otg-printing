@@ -1,14 +1,21 @@
-# Canon PIXMA G2770 Print Bridge (Native Android USB-C OTG + Docker/Cloud Relay)
+# Shrike-Print — ESP32 Wi-Fi & Android USB-C Printing Bridge for USB-Only Printers
 
-Direct printing & bridge suite for the USB-only **Canon PIXMA G2770** (`VID 0x04A9`, `PID 0x18F5`):
-1. **Native Android App (`android/`, `Canon G2770 Print`):** Plug a Type-C phone directly into the G2770 using an ordinary passive USB-C to USB-B cable or USB-C OTG adapter + USB-A-to-USB-B cable — prints PDFs and images straight over USB Host with zero laptop or extra power hub required.
-2. **Docker / Oracle Cloud Relay + Web UI (`server/`, `cups-backend/`):** Optional web print portal, IPP queue, and WebSocket bridge (`ws://` / `wss://`) if you also want your phone to act as a wireless receiver for remote printing.
+Turn a **USB-only printer** into a full standalone **wireless + mobile printer** with zero PC, zero Raspberry Pi, and zero mandatory cloud VM — powered by an **ESP32-S3 (`Shrike-Fi`)** USB-Host Wi-Fi bridge and a native **Android (`USB-C OTG` + `Wi-Fi`)** app, plus an optional Docker / CUPS / AirPrint relay.
+
+> [!NOTE]
+> **Hardware Status — Tested on Canon PIXMA G2770 (`04a9:18f5`)**
+> Every path (Android USB-C OTG, Shrike-Fi standalone Wi-Fi streaming, Fast Photo compression, hardware Nozzle Check, Reverse-Odd Manual Duplex, and background Foreground Service printing) is hardware-verified on the **Canon PIXMA G2770** (`MFG:Canon;MDL:G2070 series`) using a **Vicharak Shrike-Fi (ESP32-S3)** board and a powered USB 2.0 hub. See [Extending to Other Printers & Adding Your Requirements](#6-extending-to-other-printers--contributing) below to request or add support for other USB-only printers.
+
+### Three Printing Modes in One Repo
+1. **Phone → Shrike-Fi (ESP32-S3) Over Home Wi-Fi (`firmware/`, `android/`):** Plug the ESP32-S3 into your USB-only printer once (with 5V VBUS via powered USB hub). Any Android phone on the same Wi-Fi discovers `canon-g2770.local` / `:9101` automatically, renders PDFs & photos on-device to `600 DPI` `PWG-Raster` + IVEC XML, and streams straight over TCP `:9102`.
+2. **Phone → Printer Direct Over USB-C OTG (`android/`):** Plug a Type-C Android phone straight into the printer with a USB-C to USB-B cable or OTG adapter — zero Wi-Fi or router required.
+3. **Docker / Linux CUPS + Web UI + AirPrint Relay (`server/`, `cups-backend/`):** Optional web print portal (`:8080`), IPP/AirPrint queue (`:631`), and WebSocket device bridge (`ws://` / `wss://`) for Mac, Windows, iPhone, or remote over-the-internet printing.
 
 ---
 
-## 0. Android App (`Canon G2770 Print` — Direct Type-C OTG)
+## 0. Android App (`Canon G2770 Print` — Direct USB-C OTG & Shrike-Fi Wi-Fi)
 
-No root, no paid app, and no PC needed: modern Android USB-C phones act as USB Host natively.
+No root, no paid app, and no PC needed: modern Android phones handle rendering and USB Host / Wi-Fi streaming natively.
 
 ### Features
 - **Dual USB Printer Engine:** Automatically speaks **IPP-over-USB** (`Class 7/1/4`, HTTP/1.1 + IPP/2.0 `application/pwg-raster`) with automatic fallback to **Canon IVEC XML + PWG-Raster** (`Class 7/1/2` bulk OUT/IN), plus USB `GET_DEVICE_ID`, `GET_PORT_STATUS`, and `SOFT_RESET` job cancel.
@@ -16,7 +23,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
   - **Paper Sizes:** A4, A4 Borderless, 4" × 6", 4" × 6" Borderless, 5" × 7", 5" × 7" Borderless, Letter, A5, Legal (native Canon `cnijfilter2` `600 DPI` raster geometry).
   - **Media Types:** Plain Paper, Photo Paper Plus Glossy II, Glossy Photo Paper, Matte Photo Paper, Photo Paper, High Resolution Paper.
   - **Photos & Multi-Image Printing:** Native Android **Photos** picker (`PickMultipleVisualMedia`, up to 20 images at once) plus Share/Files import supporting JPG, PNG, WEBP, HEIC/HEIF, automatically normalized (EXIF rotation, safe memory decode) and converted into a standard printable multi-page PDF matching your selected paper size and `Scale to Fit` / Fill setting.
-  - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`) over USB-C and Shrike-Fi Wi-Fi with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
+  - **Color, Fast Photo & Canon Manual Duplex:** Color & Black & White, **Fast Photo Mode** (halves Wi-Fi photo payload size on plain/borderless transfers), Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **Reverse-Odd Manual Duplex** (selecting **Odd** automatically prints `5 -> 3 -> 1` in **Reverse** first so Page 1 lands on top, then prompts you to flip once and runs **Even** forward `2 -> 4 -> ...` just like Canon's desktop driver), official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`), and Apple Light/Dark themes (`Auto` / `Light` / `Dark`).
 - **Direct Phone → Shrike-Fi Wi-Fi Mode (Zero Mac / Zero Cloud):**
   - Automatically discovers Shrike-Fi on home Wi-Fi (`_canonbridge._tcp` mDNS + `:9101/healthz`) and streams phone-rendered PWG-Raster + Canon IVEC XML straight to Shrike-Fi (`:9102`) with no PC, cloud VM, or USB cable on your phone.
 - **Background Foreground Print Service, Persistent Resume & Pre-Flight Health:** Runs active USB-C and Shrike-Fi Wi-Fi print jobs inside an Android Foreground Service (`DirectPrintService`) with a live progress notification + Stop button so switching apps, locking the screen, or swiping the UI from Recents does not interrupt streaming (note: Android Settings → Force Stop kills the whole app process). Checks printer & paper readiness (`GET /healthz`, `GET_PORT_STATUS`, auto `/api/reset` if busy/wedged) before rendering, aborts fast on Canon IVEC hardware errors (`paper_empty`, `cover_open`, `paper_jam`), serializes `:9102` streams across the app and System Print Service, includes a one-tap **Allow Unrestricted Background** setting against OEM Doze throttling, and persists job history + multi-page **Resume P.<range>** checkpoints across restarts.
@@ -28,10 +35,10 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK: [CanonG2770Print-v1.0.11.apk](releases/CanonG2770Print-v1.0.11.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK: [CanonG2770Print-v1.0.12.apk](releases/CanonG2770Print-v1.0.12.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.11.apk
+  adb install -r releases/CanonG2770Print-v1.0.12.apk
   ```
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
@@ -75,7 +82,7 @@ No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmw
 # Upgrade firmware only later (preserves home Wi-Fi already saved in ESP32 NVS):
 ./flash.sh --flash-only
 
-# Optional: also install CanonG2770Print-v1.0.11.apk onto a USB-connected phone via adb:
+# Optional: also install CanonG2770Print-v1.0.12.apk onto a USB-connected phone via adb:
 ./flash.sh --flash-only --install-apk
 ```
 
@@ -163,8 +170,30 @@ With **only the Shrike-Fi** plugged into the G2770, CUPS shares `G2770` over IPP
   - When running the container on a Linux host on your home LAN with `network_mode: host`, `avahi-daemon` advertises the G2770 as AirPrint/IPP.
   - When running on macOS Docker, you can optionally advertise it on your WiFi with macOS's built-in Bonjour proxy (`dns-sd -P "Canon G2770" _ipp._tcp,_universal local 631 $(hostname).local rp=printers/G2770 pdl=application/pdf,image/jpeg,image/pwg-raster`), or simply use the Web Upload Page from any phone browser.
 
-## 6. Run Automated Tests
+## 6. Extending to Other Printers & Contributing
+
+This bridge is currently verified on:
+- **Canon PIXMA G2770** (`VID 0x04A9`, `PID 0x18F5` — reports `MDL:G2070 series`, supports **Canon IVEC XML + PWG-Raster** on USB `Class 7/1/2` and **IPP-over-USB** on `Class 7/1/4`).
+- **ESP32 Hardware:** **Vicharak Shrike-Fi (ESP32-S3)** over `GPIO19`/`GPIO20` native USB Host + a powered USB 2.0 hub (`VBUS 5V`). Any ESP32-S3 board with native USB OTG pins and 8 MB flash can be targeted by adjusting `BOARD`/`SHRIKE_MCU_LED_PIN` in [`config.h`](firmware/canon_bridge_s3/config.h).
+
+### What Might Work Out of the Box vs Needs Customization
+- **USB printers with IPP-over-USB (`Class 7/1/4`, `image/pwg-raster`):** The Shrike-Fi firmware forwards arbitrary raw USB Printer Class (`0x07`) streams transparently (selecting `7/1/4` when `7/1/2` isn't restricted or adjustable in `usb_printer_host.cpp`). Standard `PWG-Raster` jobs from the Android app/IPP path should be close to plug-and-play once VID/PID filters in [`device_filter.xml`](android/app/src/main/res/xml/device_filter.xml) & [`usb_printer_host.cpp`](firmware/canon_bridge_s3/usb_printer_host.cpp) include your printer.
+- **Canon PIXMA G-series / PIXMA inkjets (`G2070`, `G3070`, `G1730`, etc.):** Likely share Canon IVEC XML framing + `600 DPI` `PWG-Raster`, requiring only VID/PID checks and paper/media table verification.
+- **ESC/POS thermal printers, PCL laser printers, Epson ESC/P-R, or URF/CUPS-only models:** Require adding a protocol/raster encoder backend in Android (`engine/`) or plugging their Linux CUPS filter into the [`cups-backend/`](cups-backend/) Docker image.
+
+### Want Support for Your USB Printer? Open an Issue or PR!
+Contributors and users are encouraged to open a GitHub Issue or Pull Request with their printer requirements. Include:
+1. **Printer Model & USB ID:** From `./flash.sh --status` / `usb_info` (`J2` UART CLI) or `lsusb -v` (`VID:PID`, interface `Class/SubClass/Protocol`).
+2. **IEEE-1284 Device ID String:** Shown by `usb_info` (`MFG:...;MDL:...;CMD:...;`).
+3. **Protocol / Driver Support:** Whether your printer supports IPP-over-USB / AirPrint-over-USB, vendor command set (PCL, PostScript, ESC/POS, ESC/P-R, Canon IVEC), or has a Linux CUPS PPD/filter.
+4. **Requirements:** Needed paper sizes, borderless, duplex direction, ink/paper status polling, or maintenance commands.
+
+## 7. Run Automated Tests
 
 ```sh
+# Python backend & CUPS relay E2E tests
 .venv/bin/pytest -v
+
+# Android JVM unit tests, lint, and APKs
+cd android && ./gradlew testDebugUnitTest lintDebug assembleRelease
 ```

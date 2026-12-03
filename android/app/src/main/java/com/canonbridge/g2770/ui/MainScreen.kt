@@ -487,8 +487,9 @@ fun CanonBridgeAppScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    "1. Remove the printed stack from the output tray.\n" +
-                                        "2. Place pages face-down into the rear tray with the top edge first.",
+                                    "1. Remove the stack from the output tray (Page 1 is on top).\n" +
+                                        "2. Flip it over (blank side facing you, Page 1 sheet in front) into the rear tray.\n" +
+                                        "3. Tap Print for Even pages (2 → 4 → ...).",
                                     color = palette.textPrimary,
                                     fontSize = 15.sp,
                                     lineHeight = 22.sp
@@ -496,7 +497,7 @@ fun CanonBridgeAppScreen(
                                 if (duplexOddPageWarning) {
                                     Surface(color = palette.orangeTint, shape = RoundedCornerShape(10.dp)) {
                                         Text(
-                                            "Odd page count: final sheet stays single-sided.",
+                                            "Odd page count: set aside the bottom single-sided sheet before loading backs.",
                                             fontSize = 13.sp,
                                             color = palette.textPrimary,
                                             modifier = Modifier.padding(10.dp),
@@ -1403,7 +1404,14 @@ private fun PrintTab(
                                     items = PageSet.values().toList(),
                                     selected = options.pageSet,
                                     label = { it.label },
-                                    onSelect = { onOptionsChange(options.copy(pageSet = it)) }
+                                    onSelect = { nextSet ->
+                                        // Canon rear-tray duplex: print Odd pages in Reverse first so Page 1 lands on top, then Even Normal.
+                                        val nextOrder = when (nextSet) {
+                                            PageSet.ODD -> PageOrder.REVERSE
+                                            PageSet.EVEN, PageSet.ALL -> PageOrder.NORMAL
+                                        }
+                                        onOptionsChange(options.copy(pageSet = nextSet, pageOrder = nextOrder))
+                                    }
                                 )
                             }
 

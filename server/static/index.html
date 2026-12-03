@@ -287,13 +287,21 @@
 
     function setPageSet(val, btn) {
       setSeg('pageSet', val, 'pageSetSeg', btn);
+      const orderBtns = document.querySelectorAll('#orderSeg button');
+      if (orderBtns.length === 2) {
+        if (val === 'odd') {
+          setSeg('outputOrder', 'reverse', 'orderSeg', orderBtns[1]);
+        } else {
+          setSeg('outputOrder', 'normal', 'orderSeg', orderBtns[0]);
+        }
+      }
       const tip = document.getElementById('duplexTip');
       if (val === 'odd') {
         tip.classList.remove('hidden');
-        tip.textContent = 'Step 1 (Odd): Prints 1, 3, 5... Keep the same file selected after printing, re-feed the stack into the rear tray, then choose Even.';
+        tip.textContent = 'Step 1 (Odd · Reverse): Prints 5, 3, 1 so Page 1 lands on top. Keep the file selected, flip stack (blank side facing you) into the rear tray, then choose Even (1 → N).';
       } else if (val === 'even') {
         tip.classList.remove('hidden');
-        tip.textContent = 'Step 2 (Even): On the G2770 rear tray, place printed pages face-down (top edge in) and pick Reverse if page 1 came out at the bottom.';
+        tip.textContent = 'Step 2 (Even · 1 → N): Place printed stack into rear tray with blank side facing you and Page 1 sheet in front (set aside any bottom single-sided sheet if odd page count).';
       } else {
         tip.classList.add('hidden');
       }

@@ -10,12 +10,12 @@ class PageSelectorTest {
     @Test
     fun `odd and even selection handles ranges and reverse order`() {
         assertEquals(
-            listOf(0, 2, 4, 6),
-            PageSelector.selectZeroBasedPages(7, "", PageSet.ODD, PageOrder.NORMAL)
+            listOf(6, 4, 2, 0),
+            PageSelector.selectZeroBasedPages(7, "", PageSet.ODD, PageOrder.REVERSE)
         )
         assertEquals(
-            listOf(5, 3, 1),
-            PageSelector.selectZeroBasedPages(7, "", PageSet.EVEN, PageOrder.REVERSE)
+            listOf(1, 3, 5),
+            PageSelector.selectZeroBasedPages(7, "", PageSet.EVEN, PageOrder.NORMAL)
         )
         assertEquals(
             listOf(2, 4),
