@@ -15,7 +15,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 - **Full Native Print Controls:**
   - **Paper Sizes:** A4, A4 Borderless, 4" × 6", 4" × 6" Borderless, 5" × 7", 5" × 7" Borderless, Letter, A5, Legal (native Canon `cnijfilter2` `600 DPI` raster geometry).
   - **Media Types:** Plain Paper, Photo Paper Plus Glossy II, Glossy Photo Paper, Matte Photo Paper, Photo Paper, High Resolution Paper.
-  - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware USB maintenance Nozzle Check (`TestPrint` `nozzle_check`) with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
+  - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`) over USB-C and Shrike-Fi Wi-Fi with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
 - **Direct Phone → Shrike-Fi Wi-Fi Mode (Zero Mac / Zero Cloud):**
   - Automatically discovers Shrike-Fi on home Wi-Fi (`_canonbridge._tcp` mDNS + `:9101/healthz`) and streams phone-rendered PWG-Raster + Canon IVEC XML straight to Shrike-Fi (`:9102`) with no PC, cloud VM, or USB cable on your phone.
 - **Native Android Integration:**
@@ -26,15 +26,15 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK (generated locally under `releases/` or uploaded to GitHub Releases): `releases/CanonG2770Print-v1.0.6.apk` (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK: [CanonG2770Print-v1.0.7.apk](releases/CanonG2770Print-v1.0.7.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Install to a phone connected over ADB:
+  ```sh
+  adb install -r releases/CanonG2770Print-v1.0.7.apk
+  ```
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
   cd android
   ./gradlew testDebugUnitTest lintDebug assembleRelease
-  ```
-- Install to a phone connected over ADB:
-  ```sh
-  adb install -r releases/CanonG2770Print-v1.0.6.apk
   ```
 
 ---
@@ -44,13 +44,14 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
 - **`J2` (`UART`, USB-C via CH9102X):** Plug into a 5V phone charger (to power Shrike-Fi standalone) or Mac/PC to flash firmware and use the Serial CLI (`115200` baud).
 - **`J1` (`POWER`, USB-C native ESP32-S3 `GPIO19=D-`, `GPIO20=D+`):** Plug the Canon G2770 here (`usb_printer_host` claims `Class 7/1/2` Canon IVEC bidir by priority, falling back to `7/1/4` IPP).
-- **VBUS Catch (`D3` Schottky blocking diode on `J1`):** `J1`'s `VBUS` pin has diode `D3` (`B5817WS-TP`) pointing *into* the board's `VDD_5V` rail, and `CC1`/`CC2` have `5.1 kΩ` (`Rd`) sink resistors. Powering Shrike-Fi from `UART` (`J2`) does **not** supply `5V` out of `J1`.
-  - First test a direct cable from `J1` to the AC-powered G2770. If it requires `5V` `VBUS` to wake up USB, place a **self-powered USB 2.0 hub** (via a plain USB-C OTG adapter) or a **5V-injected USB OTG Y-cable** (shared `GND`, VBUS isolated from `J1`) between `J1` and the printer — avoid USB-C laptop PD docks.
-- **Direct Wi-Fi Endpoints (`FW 1.1.0-shrike-fi`):**
+- **VBUS & Powered Hub Note (`D3` Schottky diode on `J1`):** `J1`'s `VBUS` pin has diode `D3` (`B5817WS-TP`) pointing *into* the board's `VDD_5V` rail, and `CC1`/`CC2` have `5.1 kΩ` (`Rd`) sink resistors. Powering Shrike-Fi from `UART` (`J2`) cannot push `5V` out of `J1`, and Canon G2770 (`04a9:18f5`) ignores USB until `5V` `VBUS` is present.
+  - **Recommended hardware setup:** Wall 5V charger → **Powered USB 2.0 Hub** (`5V IN`), Shrike-Fi `J1` (`POWER`) → Hub upstream port (via OTG adapter/cable), Canon G2770 → Hub downstream port. Avoid unpowered passive adapters and USB-C laptop PD docks.
+- **Direct Wi-Fi Endpoints (`FW 1.1.1-shrike-fi`):**
   - HTTP discovery & status: `GET http://<ip>:9101/healthz`, `POST http://<ip>:9101/api/reset`
   - Framed raw USB stream: `TCP <ip>:9102` (zero-copy DMA into USB `Bulk OUT` + `Bulk IN` feedback)
   - mDNS service: `canon-g2770.local` / `_canonbridge._tcp` (`port 9101`)
-  - Serial CLI: use `server off` to disable legacy outbound `ws://` server retries (default in `1.1.0`).
+  - Serial CLI: `server off` keeps Direct Phone → Wi-Fi mode enabled without legacy outbound `ws://` retries.
+  - `1.1.1-shrike-fi` fixes Arduino-ESP32 `3.3.12` USB Host enumeration (`enumFilterCallback` whitelisting Hubs `0x09`, Printers `0x07`, and Canon `0x04A9`) and gates idle `Bulk IN` polling cleanly during active print/maintenance jobs.
 - **Status LED (`GPIO21`, blue LED `D13`):**
   - Fast blink (`180 ms`): connecting Wi-Fi
   - Medium blink (`450 ms`): Wi-Fi connected, waiting for Canon G2770 on `POWER` (`J1`)
@@ -58,21 +59,37 @@ Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
   - **Solid ON:** Wi-Fi connected AND Canon G2770 detected & ready
   - Rapid flicker (`80 ms`): printing active job
 
-## 2. Build & Flash Firmware (when Shrike-Fi is plugged into `J2`)
+## 2. One-Command Flash & Wi-Fi Setup (Prebuilt `1.1.1-shrike-fi`)
 
-Find your serial port:
+No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmware/prebuilt/`](firmware/prebuilt/). Plug Mac/PC into Shrike-Fi **`J2` (`UART`)** and run:
+
+```sh
+# First-time setup (flashes firmware + saves home 2.4 GHz Wi-Fi in NVS + sets Direct Wi-Fi mode):
+./flash.sh --ssid YOUR_HOME_24G_WIFI --pass YOUR_WIFI_PASSWORD
+
+# Interactive prompt (leave SSID blank to keep Wi-Fi already saved on the board):
+./flash.sh
+
+# Upgrade firmware only later (preserves home Wi-Fi already saved in ESP32 NVS):
+./flash.sh --flash-only
+
+# Optional: also install CanonG2770Print-v1.0.7.apk onto a USB-connected phone via adb:
+./flash.sh --flash-only --install-apk
+```
+
+Run `./flash.sh --help` for all options (`--port`, `--wifi-only`, `--status`). Requires `esptool` (`pip install esptool`, `brew install esptool`, or Arduino IDE's ESP32 core).
+
+<details>
+<summary>Manual compile from source / WebSocket cloud server setup</summary>
+
+Compile and flash from source (`arduino-cli` + ESP32 Arduino Core 3.3.12):
 
 ```sh
 ls /dev/cu.*
+python3 tools/build_flash.py --port /dev/cu.usbserialXXXX
 ```
 
-Compile and flash (uses your installed `arduino-cli` + ESP32 Arduino Core 3.3.12):
-
-```sh
-python3 tools/build_flash.py --port /dev/cu.wchusbserialXXXX
-```
-
-Open a serial terminal at `115200` baud on `J2` and configure WiFi, server URL, and token (saved to flash NVS):
+Open a serial terminal at `115200` baud on `J2` to configure optional WebSocket relay mode instead of `server off`:
 
 ```text
 wifi YOUR_WIFI_SSID YOUR_WIFI_PASSWORD
@@ -80,6 +97,8 @@ server ws://YOUR_MAC_LAN_IP:8080/ws/device
 auth device1 replace-with-device1-secret-token
 status
 ```
+
+</details>
 
 ### Phase 3 USB Host Bench Check
 Plug the G2770 into `J1` (via OTG adapter / powered hub) and run over `J2` Serial:

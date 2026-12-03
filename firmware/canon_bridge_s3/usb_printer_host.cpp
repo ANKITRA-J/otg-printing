@@ -1,5 +1,32 @@
 #include "usb_printer_host.h"
 #include <string.h>
+#include "soc/usb_dwc_struct.h"
+
+volatile uint32_t UsbPrinterHost::_enumHits = 0;
+volatile uint16_t UsbPrinterHost::_lastEnumVid = 0;
+volatile uint16_t UsbPrinterHost::_lastEnumPid = 0;
+volatile uint8_t UsbPrinterHost::_lastEnumClass = 0;
+
+bool UsbPrinterHost::enumFilterCallback(const usb_device_desc_t *devDesc, uint8_t *bConfigurationValue) {
+    // Arduino ESP32 core 3.3.11+ enables CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=1;
+    // a NULL callback causes ESP-IDF to silently reject every hub and USB device.
+    // Allow USB Hubs (0x09), Printer Class (0x07), and Canon devices (0x04A9);
+    // skip extra hub peripherals (e.g. LAN/SD/Billboard) before enum.c requests strings.
+    if (bConfigurationValue) {
+        *bConfigurationValue = 1;
+    }
+    if (!devDesc) {
+        return false;
+    }
+    _enumHits++;
+    _lastEnumVid = devDesc->idVendor;
+    _lastEnumPid = devDesc->idProduct;
+    _lastEnumClass = devDesc->bDeviceClass;
+
+    const bool isHub = (devDesc->bDeviceClass == 0x09);
+    const bool isPrinter = (devDesc->bDeviceClass == USB_CLASS_PRINTER) || (devDesc->idVendor == CANON_USB_VID);
+    return isHub || isPrinter;
+}
 
 UsbPrinterHost::UsbPrinterHost()
     : _clientHdl(nullptr),
@@ -24,6 +51,7 @@ UsbPrinterHost::UsbPrinterHost()
       _bulkInXfer(nullptr),
       _ctrlXfer(nullptr),
       _bulkInInFlight(false),
+      _bulkInActive(false),
       _ctrlInFlight(false),
       _ctrlSem(nullptr),
       _inHead(0),
@@ -55,10 +83,26 @@ bool UsbPrinterHost::begin(StatusCallback statusCb, BulkOutDoneCallback outDoneC
     hostCfg.skip_phy_setup = false;
     hostCfg.root_port_unpowered = false;
     hostCfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+#if defined(CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK) && CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK
+    hostCfg.enum_filter_cb = UsbPrinterHost::enumFilterCallback;
+#endif
 
     esp_err_t err = usb_host_install(&hostCfg);
     if (err != ESP_OK) {
         Serial.printf("[USB] usb_host_install failed: 0x%x\n", err);
+        return false;
+    }
+
+    // Register client before starting usb_lib task so devices already present on boot never miss NEW_DEV.
+    usb_host_client_config_t clientCfg = {};
+    clientCfg.is_synchronous = false;
+    clientCfg.max_num_event_msg = 6;
+    clientCfg.async.client_event_callback = UsbPrinterHost::clientEventCallback;
+    clientCfg.async.callback_arg = this;
+
+    err = usb_host_client_register(&clientCfg, &_clientHdl);
+    if (err != ESP_OK) {
+        Serial.printf("[USB] usb_host_client_register failed: 0x%x\n", err);
         return false;
     }
     Serial.println("[USB] Native USB Host installed (GPIO19=D-, GPIO20=D+ / J1)");
@@ -78,12 +122,36 @@ bool UsbPrinterHost::isConnected() const { return _connected; }
 String UsbPrinterHost::vidPid() const { return _vidPid; }
 String UsbPrinterHost::ieee1284Id() const { return _ieee1284; }
 String UsbPrinterHost::descriptorSummary() const { return _descSummary; }
+uint32_t UsbPrinterHost::enumHits() const { return _enumHits; }
 uint8_t UsbPrinterHost::ifaceProto() const { return _ifaceProto; }
 String UsbPrinterHost::usbDebug() const {
     portENTER_CRITICAL(&_debugMux);
     String copy = _usbDebug;
     portEXIT_CRITICAL(&_debugMux);
+    if (copy.length() == 0 && _enumHits > 0) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "enum#%lu(%04x:%04x c=%02x)",
+                 (unsigned long)_enumHits,
+                 (unsigned)_lastEnumVid,
+                 (unsigned)_lastEnumPid,
+                 (unsigned)_lastEnumClass);
+        return String(buf);
+    }
     return copy;
+}
+String UsbPrinterHost::usbPhyDiag() const {
+    uint32_t hprt = USB_DWC.hprt_reg.val;
+    uint32_t gotg = USB_DWC.gotgctl_reg.val;
+    unsigned ln = (hprt >> 10) & 0x3;
+    unsigned pwr = (hprt >> 12) & 0x1;
+    unsigned conn = hprt & 0x1;
+    unsigned mod = (gotg >> 21) & 0x1;
+    unsigned av = (gotg >> 18) & 0x1;
+    unsigned bv = (gotg >> 19) & 0x1;
+    char buf[72];
+    snprintf(buf, sizeof(buf), "phy(ln=%u pwr=%u conn=%u mod=%u av=%u bv=%u)",
+             ln, pwr, conn, mod, av, bv);
+    return String(buf);
 }
 
 void UsbPrinterHost::appendUsbDebug(const char *note) {
@@ -121,20 +189,6 @@ void UsbPrinterHost::usbLibTaskEntry(void *arg) {
 
 void UsbPrinterHost::usbClientTaskEntry(void *arg) {
     UsbPrinterHost *self = static_cast<UsbPrinterHost *>(arg);
-
-    usb_host_client_config_t clientCfg = {};
-    clientCfg.is_synchronous = false;
-    clientCfg.max_num_event_msg = 6;
-    clientCfg.async.client_event_callback = UsbPrinterHost::clientEventCallback;
-    clientCfg.async.callback_arg = self;
-
-    esp_err_t err = usb_host_client_register(&clientCfg, &self->_clientHdl);
-    if (err != ESP_OK) {
-        Serial.printf("[USB] usb_host_client_register failed: 0x%x\n", err);
-        vTaskDelete(nullptr);
-        return;
-    }
-
     while (true) {
         usb_host_client_handle_events(self->_clientHdl, pdMS_TO_TICKS(10));
         if (self->_pendingCleanup && self->allTransfersIdle()) {
@@ -166,7 +220,7 @@ void UsbPrinterHost::poll() {
         portEXIT_CRITICAL(&_outMux);
 
         _connected = true;
-        startBulkInLoop();
+        _bulkInActive = false;
         notifyStatus();
     } else if (_pendingDebugNotify) {
         _pendingDebugNotify = false;
@@ -481,6 +535,7 @@ void UsbPrinterHost::finalizeCleanup() {
     _vidPid = "";
     _ieee1284 = "";
     _bulkInInFlight = false;
+    _bulkInActive = false;
     _ctrlInFlight = false;
 }
 
@@ -728,6 +783,13 @@ bool UsbPrinterHost::writeBulkOut(const uint8_t *data, size_t len, uint32_t time
     return true;
 }
 
+void UsbPrinterHost::setBulkInActive(bool active) {
+    _bulkInActive = active;
+    if (active && _connected && !_closing && _devHdl) {
+        startBulkInLoop();
+    }
+}
+
 void UsbPrinterHost::bulkInCallback(usb_transfer_t *transfer) {
     UsbPrinterHost *self = static_cast<UsbPrinterHost *>(transfer->context);
     if (!self) return;
@@ -745,7 +807,9 @@ void UsbPrinterHost::bulkInCallback(usb_transfer_t *transfer) {
         return;
     }
 
-    self->startBulkInLoop();
+    if (self->_bulkInActive) {
+        self->startBulkInLoop();
+    }
 }
 
 void UsbPrinterHost::startBulkInLoop() {

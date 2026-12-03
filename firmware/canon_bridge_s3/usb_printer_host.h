@@ -20,6 +20,8 @@ public:
     String ieee1284Id() const;
     String descriptorSummary() const;
     String usbDebug() const;
+    String usbPhyDiag() const;
+    uint32_t enumHits() const;
     uint8_t ifaceProto() const;
 
     // Zero-copy async Bulk OUT API: acquire a free DMA slot, fill it, then submit or abort.
@@ -36,6 +38,7 @@ public:
     bool writeBulkOut(const uint8_t *data, size_t len, uint32_t timeoutMs = BRIDGE_USB_WRITE_TIMEOUT_MS);
 
     size_t readBulkIn(uint8_t *outBuf, size_t maxLen);
+    void setBulkInActive(bool active);
     bool softReset();
     bool getPortStatus(uint8_t *statusOut);
 
@@ -55,10 +58,16 @@ private:
 
     static void usbLibTaskEntry(void *arg);
     static void usbClientTaskEntry(void *arg);
+    static bool enumFilterCallback(const usb_device_desc_t *devDesc, uint8_t *bConfigurationValue);
     static void clientEventCallback(const usb_host_client_event_msg_t *eventMsg, void *arg);
     static void bulkOutCallback(usb_transfer_t *transfer);
     static void bulkInCallback(usb_transfer_t *transfer);
     static void ctrlCallback(usb_transfer_t *transfer);
+
+    static volatile uint32_t _enumHits;
+    static volatile uint16_t _lastEnumVid;
+    static volatile uint16_t _lastEnumPid;
+    static volatile uint8_t _lastEnumClass;
 
     void handleNewDevice(uint8_t devAddr);
     void handleDeviceGone(usb_device_handle_t devHdl);
@@ -103,6 +112,7 @@ private:
     usb_transfer_t *_bulkInXfer;
     usb_transfer_t *_ctrlXfer;
     volatile bool _bulkInInFlight;
+    volatile bool _bulkInActive;
     volatile bool _ctrlInFlight;
 
     SemaphoreHandle_t _ctrlSem;

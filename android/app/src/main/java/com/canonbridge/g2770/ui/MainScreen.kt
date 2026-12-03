@@ -366,7 +366,7 @@ fun CanonBridgeAppScreen(
                                             modifier = Modifier.background(palette.cardBg)
                                         ) {
                                             DropdownMenuItem(
-                                                text = { Text("Test Print", color = palette.textPrimary) },
+                                                text = { Text("Nozzle Check", color = palette.textPrimary) },
                                                 enabled = anyReady && !printProgress.active,
                                                 onClick = {
                                                     overflowExpanded = false
@@ -730,111 +730,130 @@ private fun PrinterStatusCard(
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(badgeBg),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                isReady -> Icons.Default.CheckCircle
-                                useShrikeDisplay -> Icons.Default.Wifi
-                                else -> Icons.Default.Usb
-                            },
-                            contentDescription = null,
-                            tint = badgeFg,
-                            modifier = Modifier.size(21.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = when {
-                                printer.usbAttached -> when {
-                                    printer.paperEmpty -> "Paper Tray Empty"
-                                    printer.portError -> "Printer Needs Attention"
-                                    else -> printer.deviceName.ifBlank { "Canon PIXMA G2770" }
-                                }
-                                shrikeReady -> when {
-                                    shrikeBridge?.paperEmpty == true -> "Paper Tray Empty"
-                                    shrikeBridge?.portError == true -> "Printer Needs Attention"
-                                    else -> shrikeBridge?.printerName ?: "Canon PIXMA G2770"
-                                }
-                                shrikeOnline -> "Shrike-Fi Online (${shrikeBridge?.host})"
-                                else -> "Printer Not Connected"
-                            },
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = when {
-                                needsPerm && printer.permissionDenied -> "USB permission denied"
-                                needsPerm -> "USB permission required"
-                                usbReady && friendlyReason.isNotBlank() -> friendlyReason
-                                usbReady -> "Ready via USB-C"
-                                shrikeReady -> "Ready via Shrike-Fi (${shrikeBridge?.host})"
-                                shrikeOnline -> "Plug G2770 into Shrike-Fi POWER port"
-                                isScanningShrike -> "Searching Wi-Fi for Shrike-Fi..."
-                                else -> "Connect USB-C or Shrike-Fi Wi-Fi"
-                            },
-                            fontSize = 13.sp,
-                            color = if ((needsPerm && printer.permissionDenied) || (shrikeOnline && !shrikeReady)) palette.orange else palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isReady -> Icons.Default.CheckCircle
+                            useShrikeDisplay -> Icons.Default.Wifi
+                            else -> Icons.Default.Usb
+                        },
+                        contentDescription = null,
+                        tint = badgeFg,
+                        modifier = Modifier.size(21.dp)
+                    )
                 }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            printer.usbAttached -> when {
+                                printer.paperEmpty -> "Paper Tray Empty"
+                                printer.portError -> "Printer Needs Attention"
+                                else -> printer.deviceName.ifBlank { "Canon PIXMA G2770" }
+                            }
+                            shrikeReady -> when {
+                                shrikeBridge?.paperEmpty == true -> "Paper Tray Empty"
+                                shrikeBridge?.portError == true -> "Printer Needs Attention"
+                                else -> shrikeBridge?.printerName ?: "Canon PIXMA G2770"
+                            }
+                            shrikeOnline -> "Shrike-Fi Online (${shrikeBridge?.host})"
+                            else -> "Printer Not Connected"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = when {
+                            needsPerm && printer.permissionDenied -> "USB permission denied"
+                            needsPerm -> "USB permission required"
+                            usbReady && friendlyReason.isNotBlank() -> friendlyReason
+                            usbReady -> "Ready via USB-C"
+                            shrikeReady -> "Ready via Shrike-Fi (${shrikeBridge?.host})"
+                            shrikeOnline -> "Plug G2770 into Shrike-Fi POWER port"
+                            isScanningShrike -> "Searching Wi-Fi for Shrike-Fi..."
+                            else -> "Connect USB-C or Shrike-Fi Wi-Fi"
+                        },
+                        fontSize = 13.sp,
+                        color = if ((needsPerm && printer.permissionDenied) || (shrikeOnline && !shrikeReady)) palette.orange else palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
-                Spacer(Modifier.width(8.dp))
-                when {
-                    needsPerm -> {
-                        Button(
-                            onClick = onGrantPermission,
-                            shape = RoundedCornerShape(20.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.blue, contentColor = Color.White),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                if (printer.permissionDenied) "Retry" else "Allow",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+            if (needsPerm || isReady || !printer.usbAttached) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = when {
+                            needsPerm -> "USB permission required to print"
+                            isReady -> "Canon ROM hardware self-test"
+                            isScanningShrike -> "Scanning subnet for Shrike-Fi"
+                            else -> "Search Wi-Fi for Shrike-Fi bridge"
+                        },
+                        fontSize = 12.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    when {
+                        needsPerm -> {
+                            Button(
+                                onClick = onGrantPermission,
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.blue, contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    if (printer.permissionDenied) "Retry" else "Allow",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
-                    }
-                    isReady -> {
-                        OutlinedButton(
-                            onClick = onTestPage,
-                            enabled = !busy,
-                            shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                        ) {
-                            Text("Test Print", fontSize = 13.sp, color = palette.blue, fontWeight = FontWeight.SemiBold)
+                        isReady -> {
+                            OutlinedButton(
+                                onClick = onTestPage,
+                                enabled = !busy,
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text("Nozzle Check", fontSize = 13.sp, color = palette.blue, fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                    }
-                    !printer.usbAttached -> {
-                        OutlinedButton(
-                            onClick = onScanShrike,
-                            enabled = !busy && !isScanningShrike,
-                            shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                if (isScanningShrike) "Scanning" else "Find Wi-Fi",
-                                fontSize = 13.sp,
-                                color = palette.blue,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        !printer.usbAttached -> {
+                            OutlinedButton(
+                                onClick = onScanShrike,
+                                enabled = !busy && !isScanningShrike,
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    if (isScanningShrike) "Scanning" else "Find Wi-Fi",
+                                    fontSize = 13.sp,
+                                    color = palette.blue,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }

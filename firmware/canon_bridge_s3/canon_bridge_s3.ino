@@ -123,6 +123,7 @@ void sendLanErrorAndClose(const char *msg) {
     if (lanClient) lanClient.stop();
     lanJobActive = false;
     lanFlushOnly = false;
+    printerHost.setBulkInActive(false);
     lanState = LAN_WAIT_HDR;
     lanHdrPos = 0;
     lanPayOff = 0;
@@ -138,6 +139,7 @@ void resetLanSession() {
     if (lanClient) lanClient.stop();
     lanJobActive = false;
     lanFlushOnly = false;
+    printerHost.setBulkInActive(false);
     lanState = LAN_WAIT_HDR;
     lanHdrPos = 0;
     lanPayOff = 0;
@@ -251,6 +253,8 @@ String buildHealthJson() {
     }
     if (printerHost.usbDebug().length() > 0) {
         doc["usb_debug"] = printerHost.usbDebug();
+    } else if (!printerHost.isConnected()) {
+        doc["usb_debug"] = printerHost.usbPhyDiag();
     }
     if (printerHost.isConnected() && lastPortStatus >= 0) {
         doc["port_status"] = lastPortStatus;
@@ -420,6 +424,7 @@ void handleControlJson(const char *jsonText, size_t len) {
         jobBytesReceived = 0;
         pendingJobEnd = false;
         jobActive = true;
+        printerHost.setBulkInActive(true);
         Serial.printf("[JOB] Started job=%s\n", activeJobId.c_str());
         return;
     }
@@ -514,16 +519,15 @@ void handleZeroCopyBinarySlot(int binSlot, size_t len) {
 
 void relayPrinterResponses() {
     uint8_t inBuf[512];
-    size_t got = printerHost.readBulkIn(inBuf, sizeof(inBuf));
-    while (got > 0) {
+    for (int chunk = 0; chunk < 4; chunk++) {
+        size_t got = printerHost.readBulkIn(inBuf, sizeof(inBuf));
+        if (got == 0) break;
         if (lanJobActive) {
             sendLanFrame(LAN_OP_USB_IN, inBuf, static_cast<uint32_t>(got));
         } else if (wsClient.isConnected()) {
             wsClient.sendBinary(inBuf, got);
-        } else {
-            Serial.printf("[USB-IN] (%u bytes): %.*s\n", (unsigned)got, (int)got, reinterpret_cast<const char *>(inBuf));
         }
-        got = printerHost.readBulkIn(inBuf, sizeof(inBuf));
+        // Discard stray idle Bulk IN bytes without blocking 115200-baud Serial/Wi-Fi.
     }
 }
 
@@ -547,6 +551,7 @@ bool pollLanStream() {
             lanClient = incoming;
             lanClient.setNoDelay(true);
             lanJobActive = true;
+            printerHost.setBulkInActive(true);
             lanFlushOnly = false;
             lanState = LAN_WAIT_HDR;
             lanHdrPos = 0;
@@ -740,7 +745,14 @@ void handleSerialCommand(const String &cmdLine) {
         }
     } else if (cmd == "usb_info") {
         if (!printerHost.isConnected()) {
-            Serial.println("[USB] No printer connected on J1");
+            usb_host_lib_info_t libInfo = {};
+            usb_host_lib_info(&libInfo);
+            Serial.printf("[USB] No printer connected on J1 (enum_hits=%lu devs=%d clients=%d %s debug=%s)\n",
+                          (unsigned long)printerHost.enumHits(),
+                          libInfo.num_devices,
+                          libInfo.num_clients,
+                          printerHost.usbPhyDiag().c_str(),
+                          printerHost.usbDebug().c_str());
         } else {
             Serial.print(printerHost.descriptorSummary());
             Serial.printf("IEEE-1284: %s\n", printerHost.ieee1284Id().c_str());
@@ -937,6 +949,7 @@ void loop() {
                 jobActive = false;
                 pendingJobEnd = false;
                 activeJobId = "";
+                printerHost.setBulkInActive(false);
                 break;
             }
         }
@@ -951,6 +964,7 @@ void loop() {
         jobActive = false;
         pendingJobEnd = false;
         activeJobId = "";
+        printerHost.setBulkInActive(false);
         didWork = true;
     }
 
