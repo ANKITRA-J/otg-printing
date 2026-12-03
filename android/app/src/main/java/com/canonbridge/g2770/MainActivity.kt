@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -28,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import com.canonbridge.g2770.bridge.CloudBridgeService
 import com.canonbridge.g2770.bridge.CloudPrintClient
 import com.canonbridge.g2770.bridge.LanDiscovery
+import com.canonbridge.g2770.bridge.PrintPowerLock
 import com.canonbridge.g2770.bridge.ShrikeWifiClient
 import com.canonbridge.g2770.engine.PageSelector
 import com.canonbridge.g2770.model.AppThemeMode
@@ -175,6 +177,13 @@ class MainActivity : ComponentActivity() {
                     statusBarStyle = if (isDark) SystemBarStyle.dark(darkBar) else SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
                     navigationBarStyle = if (isDark) SystemBarStyle.dark(darkBar) else SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
                 )
+            }
+            LaunchedEffect(printProgress.active) {
+                if (printProgress.active) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
             }
 
             CanonBridgeAppScreen(
@@ -333,6 +342,7 @@ class MainActivity : ComponentActivity() {
         outState.putString("opt_order", printOptions.pageOrder.name)
         outState.putBoolean("opt_fit", printOptions.fitToPage)
         outState.putString("opt_transport", printOptions.transport.name)
+        outState.putBoolean("opt_fast_photo", printOptions.fastPhotoMode)
     }
 
     private fun restoreUiState(state: Bundle) {
@@ -356,7 +366,8 @@ class MainActivity : ComponentActivity() {
             fitToPage = state.getBoolean("opt_fit", true),
             transport = runCatching {
                 TransportPreference.valueOf(state.getString("opt_transport").orEmpty())
-            }.getOrDefault(TransportPreference.AUTO)
+            }.getOrDefault(TransportPreference.AUTO),
+            fastPhotoMode = state.getBoolean("opt_fast_photo", false)
         )
         val savedImgPaths = state.getStringArrayList("imported_img_paths")
             ?.map { File(it) }
@@ -522,7 +533,8 @@ class MainActivity : ComponentActivity() {
             printOptions = printOptions.copy(
                 pageSet = PageSet.ALL,
                 pageOrder = PageOrder.NORMAL,
-                pageRanges = ""
+                pageRanges = "",
+                fastPhotoMode = false
             )
         }
         lifecycleScope.launch {
@@ -575,7 +587,8 @@ class MainActivity : ComponentActivity() {
                 printOptions = printOptions.copy(
                     pageSet = PageSet.ALL,
                     pageOrder = PageOrder.NORMAL,
-                    pageRanges = ""
+                    pageRanges = "",
+                    fastPhotoMode = true
                 )
                 selectedDoc = DocumentPrintPipeline.DocumentMetadata(
                     displayName = baseName,
@@ -782,6 +795,7 @@ class MainActivity : ComponentActivity() {
 
             printProgress = PrintProgressUi(true, 0.05f, "Preparing document...")
             var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
+            val powerLock = PrintPowerLock.acquire(this@MainActivity, "DirectPrint")
             try {
                 val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
                     usbManager.probePrinter()
@@ -871,6 +885,7 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 recordHistory(doc.displayName, printOptions, 0L, Result.failure(t))
             } finally {
+                powerLock.close()
                 encoded?.cleanup()
                 printProgress = PrintProgressUi(false)
                 activeCancelFlag = null

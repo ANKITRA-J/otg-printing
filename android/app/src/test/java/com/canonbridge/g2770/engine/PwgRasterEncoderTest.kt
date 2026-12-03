@@ -172,4 +172,87 @@ class PwgRasterEncoderTest {
         }
         assertEquals(h, decodedRows)
     }
+
+    @Test
+    fun `doubled half-res encoder handles odd dimensions and slashes photo stream size`() {
+        val targetW = 479
+        val targetH = 313
+        val halfW = (targetW + 1) / 2
+        val halfH = (targetH + 1) / 2
+
+        val fastOut = ByteArrayOutputStream()
+        val fastWriter = PwgRasterEncoder.PageStreamWriter(
+            out = fastOut,
+            widthPx = targetW,
+            heightPx = targetH,
+            colorMode = ColorMode.COLOR,
+            writeMagic = true,
+            dpi = 600,
+            paperSize = PaperSize.PHOTO_4X6,
+            mediaTypeId = "plain"
+        )
+        val fullOut = ByteArrayOutputStream()
+        val fullWriter = PwgRasterEncoder.PageStreamWriter(
+            out = fullOut,
+            widthPx = targetW,
+            heightPx = targetH,
+            colorMode = ColorMode.COLOR,
+            writeMagic = true,
+            dpi = 600,
+            paperSize = PaperSize.PHOTO_4X6,
+            mediaTypeId = "plain"
+        )
+        val halfRow = IntArray(halfW)
+        val fullRow = IntArray(targetW)
+        val scratchFast = ByteArray(targetW * 3)
+        val scratchFull = ByteArray(targetW * 3)
+        for (hy in 0 until halfH) {
+            for (hx in 0 until halfW) {
+                halfRow[hx] = (0xFF shl 24) or
+                    (((hx * 5 + hy * 3) and 0xFF) shl 16) or
+                    (((hx * 2 + hy * 7) and 0xFF) shl 8) or
+                    ((180 + ((hx + hy) % 5)) and 0xFF)
+            }
+            fastWriter.writeDoubledHalfResArgbRow(halfRow, halfW, scratchFast, repeatLines = 2, quantizeStep = 8)
+        }
+        for (y in 0 until targetH) {
+            val hy = y / 2
+            for (x in 0 until targetW) {
+                val hx = x / 2
+                fullRow[x] = (0xFF shl 24) or
+                    (((hx * 5 + hy * 3 + (x % 3)) and 0xFF) shl 16) or
+                    (((hx * 2 + hy * 7 + (y % 3)) and 0xFF) shl 8) or
+                    ((180 + ((hx + hy + x + y) % 5)) and 0xFF)
+            }
+            fullWriter.writeArgbRow(fullRow, scratchFull)
+        }
+        fastWriter.finish()
+        fullWriter.finish()
+
+        val encoded = fastOut.toByteArray()
+        val fullBytes = fullOut.toByteArray()
+        assertEquals(true, encoded.size < fullBytes.size / 2)
+
+        var pos = 4 + 1796
+        var decodedRows = 0
+        while (pos < encoded.size) {
+            val rep = (encoded[pos++].toInt() and 0xFF) + 1
+            var outBytes = 0
+            while (outBytes < targetW * 3) {
+                val cmd = encoded[pos++].toInt() and 0xFF
+                if (cmd < 128) {
+                    val cnt = cmd + 1
+                    pos += 3
+                    outBytes += cnt * 3
+                } else {
+                    val cnt = 257 - cmd
+                    pos += cnt * 3
+                    outBytes += cnt * 3
+                }
+            }
+            assertEquals(targetW * 3, outBytes)
+            decodedRows += rep
+        }
+        assertEquals(targetH, decodedRows)
+    }
 }

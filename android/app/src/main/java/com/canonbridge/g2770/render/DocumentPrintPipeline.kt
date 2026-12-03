@@ -558,20 +558,24 @@ object DocumentPrintPipeline {
         combinedOut: BufferedOutputStream?,
         cancelFlag: AtomicBoolean
     ) {
+        val useFastHalf = options.fastPhotoMode && dpi >= 600
+        val renderW = if (useFastHalf) (targetW + 1) / 2 else targetW
+        val renderH = if (useFastHalf) (targetH + 1) / 2 else targetH
+
         val pageW = page.width.toFloat().coerceAtLeast(1f)
         val pageH = page.height.toFloat().coerceAtLeast(1f)
         val scale = if (options.fitToPage) {
-            minOf(targetW / pageW, targetH / pageH)
+            minOf(renderW / pageW, renderH / pageH)
         } else {
-            maxOf(targetW / pageW, targetH / pageH)
+            maxOf(renderW / pageW, renderH / pageH)
         }
         val drawW = pageW * scale
         val drawH = pageH * scale
-        val dx = (targetW - drawW) / 2f
-        val dy = (targetH - drawH) / 2f
+        val dx = (renderW - drawW) / 2f
+        val dy = (renderH - drawH) / 2f
 
-        val stripBmp = Bitmap.createBitmap(targetW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
-        val argbRow = IntArray(targetW)
+        val stripBmp = Bitmap.createBitmap(renderW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
+        val argbRow = IntArray(renderW)
         val encRow = ByteArray(targetW * if (options.colorMode.id == "bw") 1 else 3)
 
         BufferedOutputStream(FileOutputStream(pageFile), 65536).use { pageOut ->
@@ -603,9 +607,9 @@ object DocumentPrintPipeline {
             try {
                 var y = 0
                 val matrix = Matrix()
-                while (y < targetH) {
+                while (y < renderH) {
                     if (cancelFlag.get()) throw IllegalStateException("Canceled")
-                    val bandH = minOf(BAND_HEIGHT, targetH - y)
+                    val bandH = minOf(BAND_HEIGHT, renderH - y)
                     stripBmp.eraseColor(Color.WHITE)
                     matrix.reset()
                     matrix.postScale(scale, scale)
@@ -613,9 +617,14 @@ object DocumentPrintPipeline {
                     page.render(stripBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
 
                     for (row in 0 until bandH) {
-                        stripBmp.getPixels(argbRow, 0, targetW, 0, row, targetW, 1)
-                        singleWriter.writeArgbRow(argbRow, encRow)
-                        combinedWriter?.writeArgbRow(argbRow, encRow)
+                        stripBmp.getPixels(argbRow, 0, renderW, 0, row, renderW, 1)
+                        if (useFastHalf) {
+                            singleWriter.writeDoubledHalfResArgbRow(argbRow, renderW, encRow, repeatLines = 2, quantizeStep = 8)
+                            combinedWriter?.writeDoubledHalfResArgbRow(argbRow, renderW, encRow, repeatLines = 2, quantizeStep = 8)
+                        } else {
+                            singleWriter.writeArgbRow(argbRow, encRow)
+                            combinedWriter?.writeArgbRow(argbRow, encRow)
+                        }
                     }
                     y += bandH
                 }
@@ -637,12 +646,16 @@ object DocumentPrintPipeline {
         combinedOut: BufferedOutputStream?,
         cancelFlag: AtomicBoolean
     ) {
+        val useFastHalf = options.fastPhotoMode && dpi >= 600
+        val renderW = if (useFastHalf) (targetW + 1) / 2 else targetW
+        val renderH = if (useFastHalf) (targetH + 1) / 2 else targetH
+
         val sw = srcBmp.width.toFloat().coerceAtLeast(1f)
         val sh = srcBmp.height.toFloat().coerceAtLeast(1f)
-        val stripBmp = Bitmap.createBitmap(targetW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
+        val stripBmp = Bitmap.createBitmap(renderW, BAND_HEIGHT, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(stripBmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val argbRow = IntArray(targetW)
+        val argbRow = IntArray(renderW)
         val encRow = ByteArray(targetW * if (options.colorMode.id == "bw") 1 else 3)
 
         val singleWriter = PwgRasterEncoder.PageStreamWriter(
@@ -672,25 +685,30 @@ object DocumentPrintPipeline {
 
         try {
             var y = 0
-            while (y < targetH) {
+            while (y < renderH) {
                 if (cancelFlag.get()) throw IllegalStateException("Canceled")
-                val bandH = minOf(BAND_HEIGHT, targetH - y)
+                val bandH = minOf(BAND_HEIGHT, renderH - y)
                 canvas.drawColor(Color.WHITE)
 
                 val matrix = computeImageTransformMatrix(
                     srcW = sw,
                     srcH = sh,
-                    dstW = targetW.toFloat(),
-                    dstH = targetH.toFloat(),
+                    dstW = renderW.toFloat(),
+                    dstH = renderH.toFloat(),
                     fitToPage = options.fitToPage,
                     yOffset = y.toFloat()
                 )
                 canvas.drawBitmap(srcBmp, matrix, paint)
 
                 for (row in 0 until bandH) {
-                    stripBmp.getPixels(argbRow, 0, targetW, 0, row, targetW, 1)
-                    singleWriter.writeArgbRow(argbRow, encRow)
-                    combinedWriter?.writeArgbRow(argbRow, encRow)
+                    stripBmp.getPixels(argbRow, 0, renderW, 0, row, renderW, 1)
+                    if (useFastHalf) {
+                        singleWriter.writeDoubledHalfResArgbRow(argbRow, renderW, encRow, repeatLines = 2, quantizeStep = 8)
+                        combinedWriter?.writeDoubledHalfResArgbRow(argbRow, renderW, encRow, repeatLines = 2, quantizeStep = 8)
+                    } else {
+                        singleWriter.writeArgbRow(argbRow, encRow)
+                        combinedWriter?.writeArgbRow(argbRow, encRow)
+                    }
                 }
                 y += bandH
             }

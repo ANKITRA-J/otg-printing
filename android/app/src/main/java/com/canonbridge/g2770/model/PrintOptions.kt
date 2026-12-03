@@ -95,7 +95,8 @@ data class PrintOptions(
     val pageRanges: String = "",
     val pageOrder: PageOrder = PageOrder.NORMAL,
     val fitToPage: Boolean = true,
-    val transport: TransportPreference = TransportPreference.AUTO
+    val transport: TransportPreference = TransportPreference.AUTO,
+    val fastPhotoMode: Boolean = false
 )
 
 data class PrinterSnapshot(

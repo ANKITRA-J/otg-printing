@@ -1293,6 +1293,7 @@ private fun PrintTab(
                         Text("More Options", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.blue)
                         val summary = buildString {
                             append(options.mediaType.label)
+                            if (options.fastPhotoMode) append(" · Fast Photo")
                             if (options.pageSet != PageSet.ALL) append(" · ${options.pageSet.label}")
                             if (options.pageOrder == PageOrder.REVERSE) append(" · Reverse")
                             if (options.pageRanges.isNotBlank()) append(" · ${options.pageRanges}")
@@ -1376,6 +1377,37 @@ private fun PrintTab(
                                     focusedBorderColor = palette.blue,
                                     unfocusedBorderColor = palette.inputBorder,
                                     errorBorderColor = palette.red
+                                )
+                            )
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = palette.divider)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Fast Photo Wi-Fi", fontSize = 15.sp, color = palette.textPrimary)
+                                Text(
+                                    "~5× faster wireless image printing",
+                                    fontSize = 12.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = options.fastPhotoMode,
+                                onCheckedChange = { onOptionsChange(options.copy(fastPhotoMode = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = palette.green,
+                                    uncheckedThumbColor = Color.White,
+                                    uncheckedTrackColor = palette.trackFill,
+                                    uncheckedBorderColor = Color.Transparent
                                 )
                             )
                         }

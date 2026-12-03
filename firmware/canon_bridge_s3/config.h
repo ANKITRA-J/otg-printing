@@ -8,7 +8,7 @@
 #define DEFAULT_DEVICE_TOKEN    "change-me-device-token"
 #define DEFAULT_TLS_INSECURE    false
 
-#define BRIDGE_FW_VERSION       "1.1.1-shrike-fi"
+#define BRIDGE_FW_VERSION       "1.1.2-shrike-fi"
 
 // Vicharak Shrike-Fi hardware pins (verified from shrike-fi_schematics.pdf v1_r0.3)
 // Native USB: GPIO19 (D-), GPIO20 (D+) -> USB-C J1 (POWER)
@@ -24,7 +24,7 @@
 
 // USB Host & Bridge stream buffers
 #define BRIDGE_MAX_CHUNK_BYTES  16384
-#define BRIDGE_USB_OUT_SLOTS    4
+#define BRIDGE_USB_OUT_SLOTS    6
 #define BRIDGE_BULK_IN_BUF_LEN  1024
 #define BRIDGE_IN_RING_SIZE     4096
 #define BRIDGE_USB_WRITE_TIMEOUT_MS 180000

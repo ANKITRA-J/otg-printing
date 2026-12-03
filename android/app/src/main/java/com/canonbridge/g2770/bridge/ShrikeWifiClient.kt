@@ -1,10 +1,15 @@
 package com.canonbridge.g2770.bridge
 
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
 import com.canonbridge.g2770.engine.CanonIvecProtocol
 import com.canonbridge.g2770.engine.IppProtocol
 import com.canonbridge.g2770.model.PrintOptions
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
@@ -14,6 +19,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +27,36 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+object PrintPowerLock {
+    fun acquire(context: Context, tagSuffix: String): Closeable {
+        val appCtx = context.applicationContext
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "canonbridge:$tagSuffix")?.apply {
+                setReferenceCounted(false)
+                acquire(15 * 60 * 1000L)
+            }
+        }.getOrNull()
+        val wifiLock = runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm?.createWifiLock(mode, "canonbridge:$tagSuffix")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+        return Closeable {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+            runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
+        }
+    }
+}
 
 /**
  * Direct Phone -> Shrike-Fi local Wi-Fi streaming client.
@@ -70,10 +106,12 @@ object ShrikeWifiClient {
         runCatching {
             val socket = Socket()
             socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.sendBufferSize = 65536
             socket.connect(InetSocketAddress(status.host, status.streamPort), 4000)
             socket.soTimeout = 180000
             socket.use { sock ->
-                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 32768))
+                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 65536))
                 val inp = DataInputStream(BufferedInputStream(sock.getInputStream(), 8192))
 
                 if (status.ifaceProto == 4) {
@@ -186,6 +224,7 @@ object ShrikeWifiClient {
                 sendData(out, CanonIvecProtocol.sendDataHeader(jobId, file.length()))
 
                 val buf = ByteArray(MAX_FRAME_CHUNK)
+                var chunkCount = 0
                 FileInputStream(file).use { fis ->
                     while (true) {
                         if (cancelFlag.get()) {
@@ -194,16 +233,24 @@ object ShrikeWifiClient {
                         }
                         val n = fis.read(buf)
                         if (n <= 0) break
-                        sendFrame(out, OP_DATA, buf, n)
+                        chunkCount++
+                        val shouldFlush = (chunkCount % 4 == 0)
+                        sendFrame(out, OP_DATA, buf, n, flush = shouldFlush)
                         sentBytes += n
-                        drainNonBlocking(inp, onLog)
-                        val label = if (copies > 1) {
-                            "Printing via Wi-Fi (copy $copy/$copies · page ${idx + 1}/${pageFiles.size})"
-                        } else {
-                            "Printing via Wi-Fi (page ${idx + 1}/${pageFiles.size})..."
+                        if (shouldFlush) {
+                            drainNonBlocking(inp, onLog)
                         }
-                        onProgress(sentBytes / copies, totalBytes, label)
+                        val sentPerCopy = sentBytes / copies
+                        val sentMb = String.format(Locale.US, "%.1f", sentPerCopy / (1024f * 1024f))
+                        val totalMb = String.format(Locale.US, "%.1f", totalBytes / (1024f * 1024f))
+                        val label = if (copies > 1) {
+                            "Wi-Fi · copy $copy/$copies · ${sentMb}/${totalMb} MB"
+                        } else {
+                            "Printing via Wi-Fi · ${sentMb}/${totalMb} MB"
+                        }
+                        onProgress(sentPerCopy, totalBytes, label)
                     }
+                    out.flush()
                 }
             }
             sendData(out, CanonIvecProtocol.endJob(jobId))
@@ -240,6 +287,7 @@ object ShrikeWifiClient {
 
         val buf = ByteArray(MAX_FRAME_CHUNK)
         var sent = 0L
+        var chunkCount = 0
         val fileLen = pwgFile.length().coerceAtLeast(1L)
         FileInputStream(pwgFile).use { fis ->
             while (true) {
@@ -249,11 +297,18 @@ object ShrikeWifiClient {
                 }
                 val n = fis.read(buf)
                 if (n <= 0) break
-                sendFrame(out, OP_DATA, buf, n)
+                chunkCount++
+                val shouldFlush = (chunkCount % 4 == 0)
+                sendFrame(out, OP_DATA, buf, n, flush = shouldFlush)
                 sent += n
-                drainNonBlocking(inp, onLog)
-                onProgress(sent, fileLen, "Printing via Shrike-Fi...")
+                if (shouldFlush) {
+                    drainNonBlocking(inp, onLog)
+                }
+                val sentMb = String.format(Locale.US, "%.1f", sent / (1024f * 1024f))
+                val totalMb = String.format(Locale.US, "%.1f", fileLen / (1024f * 1024f))
+                onProgress(sent, fileLen, "Printing via Shrike-Fi · ${sentMb}/${totalMb} MB")
             }
+            out.flush()
         }
         val replies = endAndWaitDone(out, inp)
         val combined = replies.fold(java.io.ByteArrayOutputStream()) { acc, b -> acc.write(b); acc }.toByteArray()
@@ -273,13 +328,15 @@ object ShrikeWifiClient {
         out.flush()
     }
 
-    private fun sendFrame(out: DataOutputStream, op: Int, buf: ByteArray, len: Int) {
+    private fun sendFrame(out: DataOutputStream, op: Int, buf: ByteArray, len: Int, flush: Boolean = true) {
         out.writeByte(op)
         out.writeInt(len)
         if (len > 0) {
             out.write(buf, 0, len)
         }
-        out.flush()
+        if (flush) {
+            out.flush()
+        }
     }
 
     private fun sendSoftResetFrame(out: DataOutputStream) {

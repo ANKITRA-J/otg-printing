@@ -161,59 +161,124 @@ object PwgRasterEncoder {
 
         fun writeArgbRow(argbRow: IntArray, dstRowBuf: ByteArray) {
             require(rowsWritten < heightPx) { "Too many rows written ($rowsWritten >= $heightPx)" }
-            if (colorMode == ColorMode.BW) {
-                for (x in 0 until widthPx) {
-                    val px = argbRow[x]
-                    val a = (px ushr 24) and 0xFF
-                    var r = (px ushr 16) and 0xFF
-                    var g = (px ushr 8) and 0xFF
-                    var b = px and 0xFF
-                    if (a < 255) {
-                        val inv = 255 - a
-                        r = (r * a + 255 * inv) / 255
-                        g = (g * a + 255 * inv) / 255
-                        b = (b * a + 255 * inv) / 255
-                    }
-                    val lum = ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
-                    dstRowBuf[x] = lum.toByte()
-                }
-            } else {
-                var idx = 0
-                for (x in 0 until widthPx) {
-                    val px = argbRow[x]
-                    val a = (px ushr 24) and 0xFF
-                    var r = (px ushr 16) and 0xFF
-                    var g = (px ushr 8) and 0xFF
-                    var b = px and 0xFF
-                    if (a < 255) {
-                        val inv = 255 - a
-                        r = (r * a + 255 * inv) / 255
-                        g = (g * a + 255 * inv) / 255
-                        b = (b * a + 255 * inv) / 255
-                    }
-                    dstRowBuf[idx++] = r.toByte()
-                    dstRowBuf[idx++] = g.toByte()
-                    dstRowBuf[idx++] = b.toByte()
-                }
-            }
-            writeEncodedRow(dstRowBuf)
+            encodeArgbRowIntoBuffer(argbRow, widthPx, dstRowBuf, colorMode, quantizeStep = 1)
+            writeEncodedRow(dstRowBuf, copies = 1)
             rowsWritten++
         }
 
-        fun writeEncodedRow(row: ByteArray) {
+        /**
+         * Expands a half-resolution scanline ([halfWidthPx] pixels) 2x horizontally and up to
+         * [repeatLines]x vertically into the full 600 DPI PWG stream, handling odd page widths/heights cleanly.
+         */
+        fun writeDoubledHalfResArgbRow(
+            halfArgbRow: IntArray,
+            halfWidthPx: Int,
+            dstFullRowBuf: ByteArray,
+            repeatLines: Int = 2,
+            quantizeStep: Int = 8
+        ) {
+            if (rowsWritten >= heightPx) return
+            val actualRepeats = minOf(repeatLines.coerceIn(1, 256), heightPx - rowsWritten)
+            if (colorMode == ColorMode.BW) {
+                for (hx in 0 until halfWidthPx) {
+                    val x0 = hx * 2
+                    if (x0 >= widthPx) break
+                    val px = halfArgbRow[hx]
+                    val lum = argbToLuminance(px)
+                    val q = quantizeByte(lum, quantizeStep).toByte()
+                    dstFullRowBuf[x0] = q
+                    if (x0 + 1 < widthPx) {
+                        dstFullRowBuf[x0 + 1] = q
+                    }
+                }
+            } else {
+                for (hx in 0 until halfWidthPx) {
+                    val x0 = hx * 2
+                    if (x0 >= widthPx) break
+                    val px = halfArgbRow[hx]
+                    val (r, g, b) = argbToOpaqueRgb(px)
+                    val qr = quantizeByte(r, quantizeStep).toByte()
+                    val qg = quantizeByte(g, quantizeStep).toByte()
+                    val qb = quantizeByte(b, quantizeStep).toByte()
+                    val idx0 = x0 * 3
+                    dstFullRowBuf[idx0] = qr
+                    dstFullRowBuf[idx0 + 1] = qg
+                    dstFullRowBuf[idx0 + 2] = qb
+                    if (x0 + 1 < widthPx) {
+                        dstFullRowBuf[idx0 + 3] = qr
+                        dstFullRowBuf[idx0 + 4] = qg
+                        dstFullRowBuf[idx0 + 5] = qb
+                    }
+                }
+            }
+            writeEncodedRow(dstFullRowBuf, copies = actualRepeats)
+            rowsWritten += actualRepeats
+        }
+
+        fun writeEncodedRow(row: ByteArray, copies: Int = 1) {
+            val count = copies.coerceIn(1, 256)
             val prev = prevRow
             if (prev == null) {
                 prevRow = row.copyOf()
-                repeatCount = 1
+                repeatCount = count
                 return
             }
-            if (repeatCount < 256 && row.contentEquals(prev)) {
-                repeatCount++
+            if (repeatCount + count <= 256 && row.contentEquals(prev)) {
+                repeatCount += count
                 return
             }
             flushRow(prev, repeatCount)
             System.arraycopy(row, 0, prev, 0, lineBytes)
-            repeatCount = 1
+            repeatCount = count
+        }
+
+        private fun quantizeByte(v: Int, step: Int): Int {
+            if (step <= 1) return v
+            if (step == 8) return if (v >= 252) 255 else ((v + 4) and 0xF8)
+            val half = step / 2
+            val snapped = ((v + half) / step) * step
+            return snapped.coerceIn(0, 255)
+        }
+
+        private fun argbToOpaqueRgb(px: Int): Triple<Int, Int, Int> {
+            val a = (px ushr 24) and 0xFF
+            var r = (px ushr 16) and 0xFF
+            var g = (px ushr 8) and 0xFF
+            var b = px and 0xFF
+            if (a < 255) {
+                val inv = 255 - a
+                r = (r * a + 255 * inv) / 255
+                g = (g * a + 255 * inv) / 255
+                b = (b * a + 255 * inv) / 255
+            }
+            return Triple(r, g, b)
+        }
+
+        private fun argbToLuminance(px: Int): Int {
+            val (r, g, b) = argbToOpaqueRgb(px)
+            return ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
+        }
+
+        private fun encodeArgbRowIntoBuffer(
+            argbRow: IntArray,
+            width: Int,
+            dstRowBuf: ByteArray,
+            mode: ColorMode,
+            quantizeStep: Int
+        ) {
+            if (mode == ColorMode.BW) {
+                for (x in 0 until width) {
+                    dstRowBuf[x] = quantizeByte(argbToLuminance(argbRow[x]), quantizeStep).toByte()
+                }
+            } else {
+                var idx = 0
+                for (x in 0 until width) {
+                    val (r, g, b) = argbToOpaqueRgb(argbRow[x])
+                    dstRowBuf[idx++] = quantizeByte(r, quantizeStep).toByte()
+                    dstRowBuf[idx++] = quantizeByte(g, quantizeStep).toByte()
+                    dstRowBuf[idx++] = quantizeByte(b, quantizeStep).toByte()
+                }
+            }
         }
 
         fun finish() {

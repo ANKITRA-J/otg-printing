@@ -14,6 +14,7 @@ import android.printservice.PrintService
 import android.printservice.PrinterDiscoverySession
 import com.canonbridge.g2770.MainActivity
 import com.canonbridge.g2770.bridge.LanDiscovery
+import com.canonbridge.g2770.bridge.PrintPowerLock
 import com.canonbridge.g2770.bridge.ShrikeWifiClient
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.PageOrder
@@ -236,6 +237,7 @@ class CanonPrintService : PrintService() {
 
         serviceScope.launch {
             val tempPdf = File.createTempFile("android_spool_", ".pdf", cacheDir)
+            val powerLock = PrintPowerLock.acquire(applicationContext, "PrintService")
             try {
                 FileInputStream(docFd.fileDescriptor).use { input ->
                     FileOutputStream(tempPdf).use { output ->
@@ -318,6 +320,7 @@ class CanonPrintService : PrintService() {
             } catch (t: Throwable) {
                 printJob.fail(t.message ?: "Print error")
             } finally {
+                powerLock.close()
                 cancelFlags.remove(jobKey)
                 runCatching { tempPdf.delete() }
             }

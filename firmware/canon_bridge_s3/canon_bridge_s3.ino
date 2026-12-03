@@ -73,6 +73,7 @@ uint32_t lanDrainStartMs = 0;
 uint32_t lanLastActivityMs = 0;
 volatile bool lanUsbFailed = false;
 String lanUsbErrDetail;
+String lastLanErr;
 
 // Timing & status flags
 volatile bool pendingStatusUpdate = false;
@@ -114,6 +115,7 @@ void sendLanFrame(uint8_t op, const uint8_t *payload, uint32_t len) {
 
 void sendLanErrorAndClose(const char *msg) {
     const char *text = msg ? msg : "Bridge USB error";
+    lastLanErr = String(text);
     sendLanFrame(LAN_OP_ERROR, reinterpret_cast<const uint8_t *>(text), strlen(text));
     delay(20);
     if (lanUsbSlot >= 0) {
@@ -181,6 +183,9 @@ void onBulkOutDone(uint32_t seq, uint32_t bytesSent, bool ok, const char *errDet
         if (!ok) {
             lanUsbFailed = true;
             lanUsbErrDetail = errDetail ? String(errDetail) : "USB Bulk OUT failed";
+        } else {
+            // Keep idle watchdog alive while the printer actively drains USB packets.
+            lanLastActivityMs = millis();
         }
         return;
     }
@@ -267,6 +272,11 @@ String buildHealthJson() {
         doc["port_error"] = false;
     }
     doc["job_active"] = (jobActive || lanJobActive);
+    doc["uptime_ms"] = millis();
+    doc["free_heap"] = ESP.getFreeHeap();
+    if (lastLanErr.length() > 0) {
+        doc["last_lan_err"] = lastLanErr;
+    }
     String out;
     serializeJson(doc, out);
     return out;
@@ -606,45 +616,18 @@ bool pollLanStream() {
         return work;
     }
 
-    if (lanState == LAN_RECV_PAYLOAD) {
-        if (lanUsbSlot < 0) {
-            lanUsbSlot = printerHost.acquireOutSlot(&lanUsbBuf, &lanUsbCap);
-            if (lanUsbSlot < 0) {
-                // Backpressure: pause socket reads so LWIP TCP window throttles sender cleanly
-                return work;
+    for (int batch = 0; batch < 8 && lanJobActive; batch++) {
+        if (lanState == LAN_WAIT_HDR) {
+            while (lanHdrPos < 5 && lanClient.available() > 0) {
+                int b = lanClient.read();
+                if (b < 0) break;
+                lanHdr[lanHdrPos++] = static_cast<uint8_t>(b);
+                lanLastActivityMs = millis();
+                work = true;
             }
-        }
-        while (lanPayOff < lanCurLen && lanClient.available() > 0) {
-            size_t avail = static_cast<size_t>(lanClient.available());
-            size_t rem = static_cast<size_t>(lanCurLen - lanPayOff);
-            int got = lanClient.read(lanUsbBuf + lanPayOff, avail < rem ? avail : rem);
-            if (got <= 0) break;
-            lanPayOff += static_cast<uint32_t>(got);
-            lanLastActivityMs = millis();
-            work = true;
-        }
-        if (lanPayOff == lanCurLen) {
-            if (!printerHost.submitOutSlot(lanUsbSlot, lanCurLen, nextQueueSeq++)) {
-                sendLanErrorAndClose("USB Bulk OUT async submit failed");
-                return true;
+            if (lanHdrPos < 5) {
+                break;
             }
-            lanBytesSent += lanCurLen;
-            lanUsbSlot = -1;
-            lanHdrPos = 0;
-            lanPayOff = 0;
-            lanState = LAN_WAIT_HDR;
-            printerHost.poll();
-            work = true;
-        }
-    }
-
-    while (lanJobActive && lanState == LAN_WAIT_HDR && lanClient.available() > 0) {
-        int b = lanClient.read();
-        if (b < 0) break;
-        lanHdr[lanHdrPos++] = static_cast<uint8_t>(b);
-        lanLastActivityMs = millis();
-        work = true;
-        if (lanHdrPos == 5) {
             lanCurOp = lanHdr[0];
             lanCurLen = (static_cast<uint32_t>(lanHdr[1]) << 24) |
                         (static_cast<uint32_t>(lanHdr[2]) << 16) |
@@ -657,33 +640,70 @@ bool pollLanStream() {
                 }
                 if (lanCurLen == 0) {
                     lanHdrPos = 0;
-                } else {
-                    lanPayOff = 0;
-                    lanUsbSlot = -1;
-                    lanState = LAN_RECV_PAYLOAD;
+                    continue;
                 }
+                lanPayOff = 0;
+                lanUsbSlot = -1;
+                lanState = LAN_RECV_PAYLOAD;
             } else if (lanCurOp == LAN_OP_END) {
                 lanFlushOnly = false;
                 lanState = LAN_WAIT_USB_DRAIN;
                 lanHdrPos = 0;
-                break;
+                return true;
             } else if (lanCurOp == LAN_OP_FLUSH_IN) {
                 lanFlushOnly = true;
                 lanState = LAN_WAIT_USB_DRAIN;
                 lanHdrPos = 0;
-                break;
+                return true;
             } else if (lanCurOp == LAN_OP_SOFT_RESET) {
                 printerHost.softReset();
                 lanHdrPos = 0;
+                continue;
             } else {
                 sendLanErrorAndClose("Unsupported LAN frame opcode");
                 return true;
             }
         }
+
+        if (lanState == LAN_RECV_PAYLOAD) {
+            if (lanUsbSlot < 0) {
+                lanUsbSlot = printerHost.acquireOutSlot(&lanUsbBuf, &lanUsbCap);
+                if (lanUsbSlot < 0) {
+                    // Backpressure: pause socket reads so LWIP TCP window throttles sender cleanly
+                    break;
+                }
+            }
+            while (lanPayOff < lanCurLen && lanClient.available() > 0) {
+                size_t avail = static_cast<size_t>(lanClient.available());
+                size_t rem = static_cast<size_t>(lanCurLen - lanPayOff);
+                int got = lanClient.read(lanUsbBuf + lanPayOff, avail < rem ? avail : rem);
+                if (got <= 0) break;
+                lanPayOff += static_cast<uint32_t>(got);
+                lanLastActivityMs = millis();
+                work = true;
+            }
+            if (lanPayOff < lanCurLen) {
+                break;
+            }
+            if (!printerHost.submitOutSlot(lanUsbSlot, lanCurLen, nextQueueSeq++)) {
+                sendLanErrorAndClose("USB Bulk OUT async submit failed");
+                return true;
+            }
+            lanBytesSent += lanCurLen;
+            lanUsbSlot = -1;
+            lanHdrPos = 0;
+            lanPayOff = 0;
+            lanState = LAN_WAIT_HDR;
+            printerHost.poll();
+            work = true;
+        } else {
+            break;
+        }
     }
 
     if (lanJobActive && !lanClient.connected() && lanClient.available() == 0) {
-        Serial.println("[LAN] Client disconnected");
+        Serial.printf("[LAN] Client disconnected bytes=%lu\n", (unsigned long)lanBytesSent);
+        lastLanErr = "Client closed TCP mid-job";
         resetLanSession();
     }
     return work;
