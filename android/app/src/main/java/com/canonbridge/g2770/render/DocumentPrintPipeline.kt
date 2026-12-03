@@ -47,7 +47,8 @@ object DocumentPrintPipeline {
     data class EncodedJobFiles(
         val combinedPwgFile: File,
         val perPagePwgFiles: List<File>,
-        val renderedPageCount: Int
+        val renderedPageCount: Int,
+        val selectedZeroBasedPages: List<Int> = List(renderedPageCount) { it }
     ) {
         fun cleanup() {
             runCatching { combinedPwgFile.delete() }
@@ -455,6 +456,7 @@ object DocumentPrintPipeline {
         val (targetW, targetH) = options.paperSize.pixelSizeForDpi(dpi)
         var combinedFile: File? = null
         val pageFiles = mutableListOf<File>()
+        var selectedPages: List<Int> = listOf(0)
 
         try {
             if (isPdf) {
@@ -471,6 +473,7 @@ object DocumentPrintPipeline {
                         if (pages.isEmpty()) {
                             throw IllegalArgumentException("No pages matched your Odd/Even/Range selection")
                         }
+                        selectedPages = pages
                         if (pages.size == 1) {
                             onStatus("Preparing page 1/1...")
                             val singleFile = File.createTempFile("canon_p0_", ".pwg", context.cacheDir)
@@ -540,7 +543,7 @@ object DocumentPrintPipeline {
                     bmp.recycle()
                 }
             }
-            EncodedJobFiles(combinedFile!!, pageFiles, pageFiles.size)
+            EncodedJobFiles(combinedFile!!, pageFiles, pageFiles.size, selectedPages)
         } catch (t: Throwable) {
             combinedFile?.let { runCatching { it.delete() } }
             pageFiles.forEach { runCatching { it.delete() } }

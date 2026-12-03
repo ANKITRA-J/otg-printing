@@ -13,6 +13,7 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.canonbridge.g2770.bridge.BridgeLogStore
 import com.canonbridge.g2770.engine.CanonIvecProtocol
 import com.canonbridge.g2770.engine.IppProtocol
 import com.canonbridge.g2770.model.PrintOptions
@@ -47,8 +48,7 @@ class UsbPrinterManager(context: Context) {
     private val _snapshot = MutableStateFlow(PrinterSnapshot())
     val snapshot: StateFlow<PrinterSnapshot> = _snapshot.asStateFlow()
 
-    private val _logs = MutableStateFlow<List<String>>(emptyList())
-    val logs: StateFlow<List<String>> = _logs.asStateFlow()
+    val logs: StateFlow<List<String>> = BridgeLogStore.logs
 
     private var activeDevice: UsbDevice? = null
     private var receiverRegistered = false
@@ -452,6 +452,7 @@ class UsbPrinterManager(context: Context) {
         pageFiles: List<File>,
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
+        onPageSent: ((Int) -> Unit)? = null,
         onProgress: (Long, Long, String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         usbMutex.withLock {
@@ -473,7 +474,7 @@ class UsbPrinterManager(context: Context) {
                         if (ivecEp == null) {
                             return@withContext Result.failure(IllegalStateException("No Canon IVEC (7/1/2) interface found"))
                         }
-                        return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onProgress)
+                        return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onPageSent, onProgress)
                     }
                     TransportPreference.IPP_USB -> {
                         if (ippEps.isEmpty()) {
@@ -501,7 +502,7 @@ class UsbPrinterManager(context: Context) {
                             if (ippErr != null) {
                                 log("Falling back cleanly to Canon IVEC (7/1/2)")
                             }
-                            return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onProgress)
+                            return@withContext sendViaCanonIvec(conn, ivecEp, jobTitle, pageFiles, options, cancelFlag, onPageSent, onProgress)
                         }
                         return@withContext Result.failure(
                             IllegalStateException(ippErr ?: "No compatible USB Printer interface found")
@@ -590,6 +591,7 @@ class UsbPrinterManager(context: Context) {
         pageFiles: List<File>,
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
+        onPageSent: ((Int) -> Unit)? = null,
         onProgress: (Long, Long, String) -> Unit
     ): Result<String> {
         if (!claimAndSelectInterface(conn, ep.iface, "Canon IVEC")) {
@@ -651,10 +653,16 @@ class UsbPrinterManager(context: Context) {
                         }
                     }
                     drainBulkInStatus(conn, ep.bulkIn, 150)
+                    if (copy == 1 && idx < pageFiles.lastIndex) {
+                        onPageSent?.invoke(idx)
+                    }
                 }
 
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endJob(jobId))
                 drainBulkInStatus(conn, ep.bulkIn, 300)
+                if (copy == 1 && pageFiles.isNotEmpty()) {
+                    onPageSent?.invoke(pageFiles.lastIndex)
+                }
             }
             log("Canon IVEC job completed ($sentBytes bytes)")
             return Result.success("Printed successfully (${sentBytes / 1024} KB)")
@@ -1008,7 +1016,6 @@ class UsbPrinterManager(context: Context) {
     }
 
     fun log(msg: String) {
-        val list = (_logs.value + msg).takeLast(80)
-        _logs.value = list
+        BridgeLogStore.log(msg)
     }
 }

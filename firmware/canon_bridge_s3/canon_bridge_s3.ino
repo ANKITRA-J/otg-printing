@@ -59,6 +59,7 @@ bool lanServersStarted = false;
 bool mdnsStarted = false;
 bool lanJobActive = false;
 bool lanFlushOnly = false;
+bool lanEndCompleted = false;
 LanRxState lanState = LAN_WAIT_HDR;
 uint8_t lanHdr[5];
 size_t lanHdrPos = 0;
@@ -116,6 +117,7 @@ void sendLanFrame(uint8_t op, const uint8_t *payload, uint32_t len) {
 void sendLanErrorAndClose(const char *msg) {
     const char *text = msg ? msg : "Bridge USB error";
     lastLanErr = String(text);
+    bool abortedMidStream = (lanJobActive && lanBytesSent > 0 && !lanEndCompleted && printerHost.isConnected());
     sendLanFrame(LAN_OP_ERROR, reinterpret_cast<const uint8_t *>(text), strlen(text));
     delay(20);
     if (lanUsbSlot >= 0) {
@@ -125,22 +127,7 @@ void sendLanErrorAndClose(const char *msg) {
     if (lanClient) lanClient.stop();
     lanJobActive = false;
     lanFlushOnly = false;
-    printerHost.setBulkInActive(false);
-    lanState = LAN_WAIT_HDR;
-    lanHdrPos = 0;
-    lanPayOff = 0;
-    lanUsbFailed = false;
-    lanUsbErrDetail = "";
-}
-
-void resetLanSession() {
-    if (lanUsbSlot >= 0) {
-        printerHost.abortOutSlot(lanUsbSlot);
-        lanUsbSlot = -1;
-    }
-    if (lanClient) lanClient.stop();
-    lanJobActive = false;
-    lanFlushOnly = false;
+    lanEndCompleted = false;
     printerHost.setBulkInActive(false);
     lanState = LAN_WAIT_HDR;
     lanHdrPos = 0;
@@ -148,6 +135,33 @@ void resetLanSession() {
     lanBytesSent = 0;
     lanUsbFailed = false;
     lanUsbErrDetail = "";
+    if (abortedMidStream) {
+        Serial.println("[LAN] Mid-job error -> issuing USB SOFT_RESET to recover printer");
+        printerHost.softReset();
+    }
+}
+
+void resetLanSession() {
+    bool abortedMidStream = (lanJobActive && lanBytesSent > 0 && !lanEndCompleted && printerHost.isConnected());
+    if (lanUsbSlot >= 0) {
+        printerHost.abortOutSlot(lanUsbSlot);
+        lanUsbSlot = -1;
+    }
+    if (lanClient) lanClient.stop();
+    lanJobActive = false;
+    lanFlushOnly = false;
+    lanEndCompleted = false;
+    printerHost.setBulkInActive(false);
+    lanState = LAN_WAIT_HDR;
+    lanHdrPos = 0;
+    lanPayOff = 0;
+    lanBytesSent = 0;
+    lanUsbFailed = false;
+    lanUsbErrDetail = "";
+    if (abortedMidStream) {
+        Serial.println("[LAN] Client disconnected mid-stream -> issuing USB SOFT_RESET to eject/recover printer");
+        printerHost.softReset();
+    }
 }
 
 void loadConfig() {
@@ -563,6 +577,7 @@ bool pollLanStream() {
             lanJobActive = true;
             printerHost.setBulkInActive(true);
             lanFlushOnly = false;
+            lanEndCompleted = false;
             lanState = LAN_WAIT_HDR;
             lanHdrPos = 0;
             lanPayOff = 0;
@@ -609,6 +624,7 @@ bool pollLanStream() {
                 sendLanFrame(LAN_OP_DONE, nullptr, 0);
                 lanState = LAN_WAIT_HDR;
                 lanBytesSent = 0;
+                lanEndCompleted = true;
                 lanLastActivityMs = millis();
             }
             work = true;
@@ -690,6 +706,7 @@ bool pollLanStream() {
                 return true;
             }
             lanBytesSent += lanCurLen;
+            lanEndCompleted = false;
             lanUsbSlot = -1;
             lanHdrPos = 0;
             lanPayOff = 0;

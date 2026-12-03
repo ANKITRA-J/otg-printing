@@ -56,4 +56,27 @@ object PageSelector {
         val ordered = if (pageOrder == PageOrder.REVERSE) filtered.reversed() else filtered
         return ordered.map { it - 1 }
     }
+
+    /**
+     * Formats 1-based page numbers into a compact ascending range expression (e.g. "4-7, 9").
+     */
+    fun formatPageRangeSpec(oneBasedPages: List<Int>): String {
+        val sorted = oneBasedPages.filter { it >= 1 }.distinct().sorted()
+        if (sorted.isEmpty()) return ""
+        val ranges = mutableListOf<String>()
+        var start = sorted[0]
+        var prev = sorted[0]
+        for (i in 1 until sorted.size) {
+            val cur = sorted[i]
+            if (cur == prev + 1) {
+                prev = cur
+            } else {
+                ranges.add(if (start == prev) "$start" else "$start-$prev")
+                start = cur
+                prev = cur
+            }
+        }
+        ranges.add(if (start == prev) "$start" else "$start-$prev")
+        return ranges.joinToString(", ")
+    }
 }

@@ -23,10 +23,24 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+
+object BridgeLogStore {
+    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+    fun log(msg: String) {
+        synchronized(this) {
+            _logs.value = (_logs.value + msg).takeLast(80)
+        }
+    }
+}
 
 object PrintPowerLock {
     fun acquire(context: Context, tagSuffix: String): Closeable {
@@ -98,6 +112,7 @@ object ShrikeWifiClient {
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
         onLog: (String) -> Unit,
+        onPageSent: ((Int) -> Unit)? = null,
         onProgress: (Long, Long, String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         if (!status.printerConnected) {
@@ -117,7 +132,7 @@ object ShrikeWifiClient {
                 if (status.ifaceProto == 4) {
                     sendViaIppStream(out, inp, jobTitle, pwgFile, options, cancelFlag, onLog, onProgress)
                 } else {
-                    sendViaCanonIvecStream(out, inp, jobTitle, pageFiles, options, cancelFlag, onLog, onProgress)
+                    sendViaCanonIvecStream(out, inp, jobTitle, pageFiles, options, cancelFlag, onLog, onPageSent, onProgress)
                 }
             }
         }.fold(
@@ -195,6 +210,7 @@ object ShrikeWifiClient {
         options: PrintOptions,
         cancelFlag: AtomicBoolean,
         onLog: (String) -> Unit,
+        onPageSent: ((Int) -> Unit)? = null,
         onProgress: (Long, Long, String) -> Unit
     ): Result<String> {
         val totalBytes = pageFiles.sumOf { it.length() }.coerceAtLeast(1L)
@@ -252,10 +268,17 @@ object ShrikeWifiClient {
                     }
                     out.flush()
                 }
+                if (pageFiles.size > 1 && idx < pageFiles.lastIndex) {
+                    logIvecReplies(flushAndWaitDone(out, inp), onLog)
+                    if (copy == 1) onPageSent?.invoke(idx)
+                }
             }
             sendData(out, CanonIvecProtocol.endJob(jobId))
             val feedback = if (copy == copies) endAndWaitDone(out, inp) else flushAndWaitDone(out, inp)
             logIvecReplies(feedback, onLog)
+            if (copy == 1 && pageFiles.isNotEmpty()) {
+                onPageSent?.invoke(pageFiles.lastIndex)
+            }
         }
         return Result.success("Printed via Shrike-Fi (${sentBytes / 1024} KB)")
     }

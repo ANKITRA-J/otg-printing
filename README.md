@@ -19,6 +19,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
   - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`) over USB-C and Shrike-Fi Wi-Fi with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
 - **Direct Phone → Shrike-Fi Wi-Fi Mode (Zero Mac / Zero Cloud):**
   - Automatically discovers Shrike-Fi on home Wi-Fi (`_canonbridge._tcp` mDNS + `:9101/healthz`) and streams phone-rendered PWG-Raster + Canon IVEC XML straight to Shrike-Fi (`:9102`) with no PC, cloud VM, or USB cable on your phone.
+- **Background Foreground Print Service & Multi-Page Resume:** Runs active USB-C and Shrike-Fi Wi-Fi print jobs inside an Android Foreground Service (`DirectPrintService`) with a live progress notification + Stop button so switching apps, locking the screen, or swiping the UI from Recents does not interrupt streaming (note: Android Settings → Force Stop kills the whole app process). Tracks per-page completion for multi-page PDFs and photo batches so if a connection drops mid-job, you get a one-tap **Resume P.<range>** and **Reset Printer** recovery banner.
 - **Native Android Integration:**
   - Registers as an Android **System Print Service** (`Settings -> Printing -> Canon G2770 Print`) with live USB attach/permission state tracking so WhatsApp, Chrome, Files, Gallery, and PDF viewers can print directly from the Android Print sheet.
   - Registers as an Android **Share / Open With** target (`SEND`, `SEND_MULTIPLE`, `VIEW`) for PDFs (`application/pdf`, `application/x-pdf`, generic file manager/WhatsApp `*/*` shares) and images (`image/*`).
@@ -27,10 +28,10 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK: [CanonG2770Print-v1.0.9.apk](releases/CanonG2770Print-v1.0.9.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK: [CanonG2770Print-v1.0.10.apk](releases/CanonG2770Print-v1.0.10.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.9.apk
+  adb install -r releases/CanonG2770Print-v1.0.10.apk
   ```
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
@@ -47,12 +48,12 @@ Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
 - **`J1` (`POWER`, USB-C native ESP32-S3 `GPIO19=D-`, `GPIO20=D+`):** Plug the Canon G2770 here (`usb_printer_host` claims `Class 7/1/2` Canon IVEC bidir by priority, falling back to `7/1/4` IPP).
 - **VBUS & Powered Hub Note (`D3` Schottky diode on `J1`):** `J1`'s `VBUS` pin has diode `D3` (`B5817WS-TP`) pointing *into* the board's `VDD_5V` rail, and `CC1`/`CC2` have `5.1 kΩ` (`Rd`) sink resistors. Powering Shrike-Fi from `UART` (`J2`) cannot push `5V` out of `J1`, and Canon G2770 (`04a9:18f5`) ignores USB until `5V` `VBUS` is present.
   - **Recommended hardware setup:** Wall 5V charger → **Powered USB 2.0 Hub** (`5V IN`), Shrike-Fi `J1` (`POWER`) → Hub upstream port (via OTG adapter/cable), Canon G2770 → Hub downstream port. Avoid unpowered passive adapters and USB-C laptop PD docks.
-- **Direct Wi-Fi Endpoints (`FW 1.1.2-shrike-fi`):**
+- **Direct Wi-Fi Endpoints (`FW 1.1.3-shrike-fi`):**
   - HTTP discovery & status: `GET http://<ip>:9101/healthz`, `POST http://<ip>:9101/api/reset`
   - Framed raw USB stream: `TCP <ip>:9102` (zero-copy DMA into USB `Bulk OUT` + `Bulk IN` feedback)
   - mDNS service: `canon-g2770.local` / `_canonbridge._tcp` (`port 9101`)
   - Serial CLI: `server off` keeps Direct Phone → Wi-Fi mode enabled without legacy outbound `ws://` retries.
-  - `1.1.2-shrike-fi` batches multi-frame TCP→USB transfers across 6 USB OUT slots, refreshes the idle watchdog on USB transfer completions, and preserves `1.1.1-shrike-fi` Arduino-ESP32 `3.3.12` USB Host enumeration (`enumFilterCallback`).
+  - `1.1.3-shrike-fi` adds automatic USB `SOFT_RESET` recovery whenever a TCP print session disconnects or errors mid-stream before `END`, forcing the Canon G2770 to clear its stalled print buffer and eject any partial sheet cleanly, while keeping `1.1.2` 6-slot USB OUT batching + `1.1.1` Arduino-ESP32 `3.3.12` USB Host enumeration (`enumFilterCallback`).
 - **Status LED (`GPIO21`, blue LED `D13`):**
   - Fast blink (`180 ms`): connecting Wi-Fi
   - Medium blink (`450 ms`): Wi-Fi connected, waiting for Canon G2770 on `POWER` (`J1`)
@@ -60,7 +61,7 @@ Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
   - **Solid ON:** Wi-Fi connected AND Canon G2770 detected & ready
   - Rapid flicker (`80 ms`): printing active job
 
-## 2. One-Command Flash & Wi-Fi Setup (Prebuilt `1.1.2-shrike-fi`)
+## 2. One-Command Flash & Wi-Fi Setup (Prebuilt `1.1.3-shrike-fi`)
 
 No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmware/prebuilt/`](firmware/prebuilt/). Plug Mac/PC into Shrike-Fi **`J2` (`UART`)** and run:
 
@@ -74,7 +75,7 @@ No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmw
 # Upgrade firmware only later (preserves home Wi-Fi already saved in ESP32 NVS):
 ./flash.sh --flash-only
 
-# Optional: also install CanonG2770Print-v1.0.9.apk onto a USB-connected phone via adb:
+# Optional: also install CanonG2770Print-v1.0.10.apk onto a USB-connected phone via adb:
 ./flash.sh --flash-only --install-apk
 ```
 

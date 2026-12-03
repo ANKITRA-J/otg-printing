@@ -27,11 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.canonbridge.g2770.bridge.CloudBridgeService
-import com.canonbridge.g2770.bridge.CloudPrintClient
 import com.canonbridge.g2770.bridge.LanDiscovery
-import com.canonbridge.g2770.bridge.PrintPowerLock
 import com.canonbridge.g2770.bridge.ShrikeWifiClient
-import com.canonbridge.g2770.engine.PageSelector
 import com.canonbridge.g2770.model.AppThemeMode
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.MediaType
@@ -43,13 +40,12 @@ import com.canonbridge.g2770.model.PrintOptions
 import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
+import com.canonbridge.g2770.service.DirectPrintService
 import com.canonbridge.g2770.ui.BridgeSettingsUi
 import com.canonbridge.g2770.ui.CanonBridgeAppScreen
 import com.canonbridge.g2770.ui.PrintProgressUi
 import com.canonbridge.g2770.usb.UsbPrinterManager
 import java.io.File
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -70,6 +66,9 @@ class MainActivity : ComponentActivity() {
     private var printOptions by mutableStateOf(PrintOptions())
     private var printProgress by mutableStateOf(PrintProgressUi())
     private var statusMessage by mutableStateOf<String?>(null)
+    private var resumePageRange by mutableStateOf<String?>(null)
+    private var needsPrinterReset by mutableStateOf(false)
+    private var consumedOutcomeId: String? = null
     private var showDuplexDialog by mutableStateOf(false)
     private var duplexOddPageWarning by mutableStateOf(false)
     private var jobHistory by mutableStateOf<List<PrintJobHistoryItem>>(emptyList())
@@ -81,7 +80,6 @@ class MainActivity : ComponentActivity() {
     private var isScanningShrike by mutableStateOf(false)
     private var shrikeNote by mutableStateOf<String?>(null)
 
-    private var activeCancelFlag: AtomicBoolean? = null
     private var pendingBridgeStart = false
     private var cachedImageFiles: List<File> = emptyList()
     private var generatedImagePdf: File? = null
@@ -126,6 +124,7 @@ class MainActivity : ComponentActivity() {
         usbManager = UsbPrinterManager(this)
         usbManager.startMonitoring()
         loadSavedSettings()
+        consumedOutcomeId = prefs.getString("consumed_outcome_id", null)
 
         phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
         if (phoneIp != null) {
@@ -138,7 +137,11 @@ class MainActivity : ComponentActivity() {
             while (isActive) {
                 delay(4000)
                 val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
-                if (targetHost.isNotBlank() && !isScanningShrike && !printProgress.active) {
+                if (targetHost.isNotBlank() &&
+                    !isScanningShrike &&
+                    !printProgress.active &&
+                    !DirectPrintService.progress.value.active
+                ) {
                     val fresh = LanDiscovery.probeShrike(targetHost)
                     if (fresh != null) {
                         shrikeBridge = fresh
@@ -164,6 +167,9 @@ class MainActivity : ComponentActivity() {
             val logs by usbManager.logs.collectAsState()
             val bridgeRunning by CloudBridgeService.running.collectAsState()
             val bridgeStatus by CloudBridgeService.bridgeStatus.collectAsState()
+            val serviceProgress by DirectPrintService.progress.collectAsState()
+            val serviceOutcome by DirectPrintService.outcome.collectAsState()
+            val effectiveProgress = if (serviceProgress.active) serviceProgress else printProgress
 
             val sysDark = isSystemInDarkTheme()
             val isDark = when (themeMode) {
@@ -178,11 +184,30 @@ class MainActivity : ComponentActivity() {
                     navigationBarStyle = if (isDark) SystemBarStyle.dark(darkBar) else SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
                 )
             }
-            LaunchedEffect(printProgress.active) {
-                if (printProgress.active) {
+            LaunchedEffect(effectiveProgress.active) {
+                if (effectiveProgress.active) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            LaunchedEffect(serviceOutcome?.eventId) {
+                val ev = serviceOutcome ?: return@LaunchedEffect
+                if (ev.eventId == consumedOutcomeId) return@LaunchedEffect
+                consumedOutcomeId = ev.eventId
+                prefs.edit().putString("consumed_outcome_id", ev.eventId).apply()
+                statusMessage = ev.statusMessage
+                resumePageRange = ev.resumePageRange
+                needsPrinterReset = ev.needsPrinterReset
+                ev.shrikeStatus?.let { shrikeBridge = it }
+                if (jobHistory.none { it.id == ev.historyItem.id }) {
+                    jobHistory = (listOf(ev.historyItem) + jobHistory).take(30)
+                }
+                if (ev.showDuplexEvenDialog) {
+                    duplexOddPageWarning = ev.duplexOddPageWarning
+                    showDuplexDialog = true
+                } else if (ev.resetPageSetToAll) {
+                    printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
                 }
             }
 
@@ -192,8 +217,10 @@ class MainActivity : ComponentActivity() {
                 previewBitmap = previewBitmap,
                 previewPageIndex = previewPageIndex,
                 options = printOptions,
-                printProgress = printProgress,
+                printProgress = effectiveProgress,
                 lastStatusMessage = statusMessage,
+                resumePageRange = resumePageRange,
+                needsPrinterReset = needsPrinterReset,
                 selectedTab = activeTab,
                 onSelectTab = { activeTab = it },
                 themeMode = themeMode,
@@ -243,13 +270,19 @@ class MainActivity : ComponentActivity() {
                         val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
                         val ok = when {
                             usbReady -> usbManager.sendSoftReset()
-                            shrikeHost.isNotBlank() -> ShrikeWifiClient.sendSoftReset(shrikeHost)
+                            shrikeHost.isNotBlank() -> ShrikeWifiClient.sendSoftReset(host = shrikeHost)
                             else -> false
                         }
-                        statusMessage = if (ok) {
-                            "Printer connection refreshed"
+                        if (ok) {
+                            needsPrinterReset = false
+                            val pendingRange = resumePageRange
+                            statusMessage = if (pendingRange != null) {
+                                "Printer connection refreshed · tap Resume P.$pendingRange"
+                            } else {
+                                "Printer connection refreshed"
+                            }
                         } else {
-                            "Could not reset printer connection"
+                            statusMessage = "Could not reset printer connection"
                         }
                     }
                 },
@@ -267,19 +300,15 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onStartPrint = { startPrintJob() },
+                onResumePrint = { range -> resumePrintJob(range) },
                 onCancelPrint = {
-                    activeCancelFlag?.set(true)
-                    lifecycleScope.launch {
-                        val usbReady = usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted
-                        val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
-                        if (usbReady) {
-                            usbManager.sendSoftReset()
-                        } else if (shrikeHost.isNotBlank()) {
-                            ShrikeWifiClient.sendSoftReset(shrikeHost)
-                        }
-                    }
+                    DirectPrintService.cancel(this@MainActivity)
                 },
-                onDismissStatus = { statusMessage = null },
+                onDismissStatus = {
+                    statusMessage = null
+                    resumePageRange = null
+                    needsPrinterReset = false
+                },
                 onDismissDuplexDialog = {
                     showDuplexDialog = false
                     printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
@@ -343,11 +372,17 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("opt_fit", printOptions.fitToPage)
         outState.putString("opt_transport", printOptions.transport.name)
         outState.putBoolean("opt_fast_photo", printOptions.fastPhotoMode)
+        outState.putString("status_msg", statusMessage)
+        outState.putString("resume_range", resumePageRange)
+        outState.putBoolean("needs_printer_reset", needsPrinterReset)
     }
 
     private fun restoreUiState(state: Bundle) {
         activeTab = state.getInt("active_tab", 0)
         previewPageIndex = state.getInt("preview_page_index", 0)
+        statusMessage = state.getString("status_msg")
+        resumePageRange = state.getString("resume_range")
+        needsPrinterReset = state.getBoolean("needs_printer_reset", false)
         printOptions = PrintOptions(
             paperSize = state.getString("opt_paper")?.let { PaperSize.fromId(it) } ?: PaperSize.A4,
             mediaType = state.getString("opt_media")?.let { MediaType.fromId(it) } ?: MediaType.PLAIN,
@@ -421,7 +456,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         imagePdfRebuildJob?.cancel()
-        if (!isChangingConfigurations) {
+        if (!isChangingConfigurations && !DirectPrintService.progress.value.active) {
             clearImportedImageCache()
         }
         usbManager.stopMonitoring()
@@ -530,6 +565,8 @@ class MainActivity : ComponentActivity() {
         selectedUri = uri
         if (resetPrintSelection) {
             previewPageIndex = 0
+            resumePageRange = null
+            needsPrinterReset = false
             printOptions = printOptions.copy(
                 pageSet = PageSet.ALL,
                 pageOrder = PageOrder.NORMAL,
@@ -584,6 +621,8 @@ class MainActivity : ComponentActivity() {
                 val pdfUri = Uri.fromFile(pdfFile)
                 selectedUri = pdfUri
                 previewPageIndex = 0
+                resumePageRange = null
+                needsPrinterReset = false
                 printOptions = printOptions.copy(
                     pageSet = PageSet.ALL,
                     pageOrder = PageOrder.NORMAL,
@@ -620,7 +659,7 @@ class MainActivity : ComponentActivity() {
                 val newPdf = DocumentPrintPipeline.buildPdfFromImageFiles(this@MainActivity, sources, optionsForLayout)
                 val oldPdf = generatedImagePdf
                 generatedImagePdf = newPdf
-                if (oldPdf != null && oldPdf != newPdf) {
+                if (oldPdf != null && oldPdf != newPdf && !DirectPrintService.progress.value.active) {
                     runCatching { oldPdf.delete() }
                 }
                 val pdfUri = Uri.fromFile(newPdf)
@@ -654,259 +693,65 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runTestPagePrint() {
-        if (printProgress.active) return
-        val cancelFlag = AtomicBoolean(false)
-        activeCancelFlag = cancelFlag
-        val testOptions = printOptions.copy(colorMode = ColorMode.COLOR, copies = 1)
-        lifecycleScope.launch {
-            var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
-            try {
-                printProgress = PrintProgressUi(true, 0.1f, "Checking printer...")
-                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
-                    usbManager.probePrinter()
-                } else {
-                    usbManager.snapshot.value
-                }
-                val usbReady = snap.usbAttached && snap.permissionGranted
-                val useShrikeWifi = when (printOptions.transport) {
-                    TransportPreference.SHRIKE_WIFI -> true
-                    TransportPreference.AUTO -> !usbReady
-                    else -> false
-                }
-
-                if (useShrikeWifi) {
-                    val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
-                    val shrike = (if (targetHost.isNotBlank()) LanDiscovery.probeShrike(targetHost) else null)
-                        ?: LanDiscovery.discoverShrikeBridge(this@MainActivity, preferredHost = targetHost)
-                    if (shrike == null) {
-                        recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
-                        return@launch
-                    }
-                    shrikeBridge = shrike
-                    if (!shrike.printerConnected) {
-                        recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Plug Canon G2770 into Shrike-Fi POWER port")))
-                        return@launch
-                    }
-                    if (shrike.ifaceProto != 4) {
-                        printProgress = PrintProgressUi(true, 0.5f, "Printing nozzle check via Shrike-Fi...")
-                        val hwRes = ShrikeWifiClient.runHardwareNozzleCheck(shrike) { usbManager.log(it) }
-                        if (hwRes.isSuccess) {
-                            recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, hwRes)
-                            return@launch
-                        }
-                        usbManager.log("Shrike hardware nozzle fallback: ${hwRes.exceptionOrNull()?.message}")
-                    }
-                    printProgress = PrintProgressUi(true, 0.3f, "Preparing test page...")
-                    encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, testOptions, 600)
-                    val res = ShrikeWifiClient.printPwgJob(
-                        status = shrike,
-                        jobTitle = "G2770 Nozzle Check",
-                        pwgFile = encoded.combinedPwgFile,
-                        pageFiles = encoded.perPagePwgFiles,
-                        options = testOptions,
-                        cancelFlag = cancelFlag,
-                        onLog = { usbManager.log(it) }
-                    ) { sent, total, lbl ->
-                        val frac = if (total > 0) 0.3f + 0.7f * (sent.toFloat() / total) else 0.5f
-                        printProgress = PrintProgressUi(true, frac, lbl)
-                    }
-                    recordHistory("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), encoded.combinedPwgFile.length(), res)
-                    return@launch
-                }
-
-                // Prefer Canon's built-in firmware nozzle check command on USB IVEC (prints exact Canon grid)
-                if (printOptions.transport != TransportPreference.IPP_USB &&
-                    printOptions.transport != TransportPreference.CLOUD_BRIDGE &&
-                    usbReady &&
-                    snap.supportsCanonIvec
-                ) {
-                    printProgress = PrintProgressUi(true, 0.5f, "Printing nozzle check...")
-                    val hwRes = usbManager.runHardwareNozzleCheck()
-                    if (hwRes.isSuccess) {
-                        recordHistory("Nozzle Check", testOptions, 0L, hwRes)
-                        return@launch
-                    }
-                    usbManager.log("Hardware nozzle check fallback: ${hwRes.exceptionOrNull()?.message}")
-                }
-
-                val effectiveDpi = DocumentPrintPipeline.resolveEncodeDpi(snap, testOptions)
-                printProgress = PrintProgressUi(true, 0.3f, "Preparing test page...")
-                encoded = DocumentPrintPipeline.encodeDiagnosticTestPage(this@MainActivity, testOptions, effectiveDpi)
-                val res = usbManager.printPwgJobFile(
-                    jobTitle = "G2770 Nozzle Check",
-                    pwgFile = encoded.combinedPwgFile,
-                    pageFiles = encoded.perPagePwgFiles,
-                    options = testOptions,
-                    cancelFlag = cancelFlag
-                ) { sent, total, lbl ->
-                    val frac = if (total > 0) 0.3f + 0.7f * (sent.toFloat() / total) else 0.5f
-                    printProgress = PrintProgressUi(true, frac, lbl)
-                }
-                recordHistory("Nozzle Check", testOptions, encoded.combinedPwgFile.length(), res)
-            } catch (t: Throwable) {
-                recordHistory("Nozzle Check", testOptions, 0L, Result.failure(t))
-            } finally {
-                encoded?.cleanup()
-                printProgress = PrintProgressUi(false)
-                activeCancelFlag = null
-            }
+    private fun maybeRequestPrintNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean("asked_print_notif", false)
+        ) {
+            prefs.edit().putBoolean("asked_print_notif", true).apply()
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
+    private fun runTestPagePrint() {
+        if (printProgress.active || DirectPrintService.progress.value.active) return
+        maybeRequestPrintNotificationPermission()
+        resumePageRange = null
+        needsPrinterReset = false
+        val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+        DirectPrintService.startNozzleCheck(
+            context = this,
+            options = printOptions,
+            shrikeHost = shrikeHost
+        )
+    }
+
+    private fun resumePrintJob(range: String) {
+        if (printProgress.active || DirectPrintService.progress.value.active) return
+        printOptions = printOptions.copy(
+            pageRanges = range,
+            pageSet = PageSet.ALL
+        )
+        startPrintJob()
+    }
+
     private fun startPrintJob() {
-        if (printProgress.active) return
-        val cancelFlag = AtomicBoolean(false)
-        activeCancelFlag = cancelFlag
+        if (printProgress.active || DirectPrintService.progress.value.active) return
+        maybeRequestPrintNotificationPermission()
+        resumePageRange = null
+        needsPrinterReset = false
 
         lifecycleScope.launch {
             if (imagePdfRebuildJob?.isActive == true) {
                 imagePdfRebuildJob?.join()
             }
-            val uri = selectedUri ?: run {
-                activeCancelFlag = null
-                return@launch
-            }
-            val doc = selectedDoc ?: run {
-                activeCancelFlag = null
-                return@launch
-            }
-            if (printOptions.transport == TransportPreference.CLOUD_BRIDGE) {
-                try {
-                    printProgress = PrintProgressUi(true, 0.35f, "Uploading to remote printer...")
-                    val res = CloudPrintClient.submitToServer(
-                        context = this@MainActivity,
-                        baseUrl = bridgeSettings.httpBaseUrl,
-                        username = bridgeSettings.httpUsername,
-                        password = bridgeSettings.httpPassword,
-                        fileUri = uri,
-                        fileName = doc.displayName,
-                        options = printOptions
-                    )
-                    recordHistory(doc.displayName, printOptions, doc.fileSizeBytes.coerceAtLeast(0L), res)
-                } catch (t: Throwable) {
-                    recordHistory(doc.displayName, printOptions, 0L, Result.failure(t))
-                } finally {
-                    printProgress = PrintProgressUi(false)
-                    activeCancelFlag = null
-                }
-                return@launch
-            }
-
-            printProgress = PrintProgressUi(true, 0.05f, "Preparing document...")
-            var encoded: DocumentPrintPipeline.EncodedJobFiles? = null
-            val powerLock = PrintPowerLock.acquire(this@MainActivity, "DirectPrint")
-            try {
-                val snap = if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted && !usbManager.snapshot.value.probed) {
-                    usbManager.probePrinter()
-                } else {
-                    usbManager.snapshot.value
-                }
-                val usbReady = snap.usbAttached && snap.permissionGranted
-                val useShrikeWifi = when (printOptions.transport) {
-                    TransportPreference.SHRIKE_WIFI -> true
-                    TransportPreference.AUTO -> !usbReady && (shrikeBridge?.printerConnected == true || bridgeSettings.shrikeHost.isNotBlank())
-                    else -> false
-                }
-
-                val targetShrike = if (useShrikeWifi) {
-                    val targetHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
-                    val probed = (if (targetHost.isNotBlank()) LanDiscovery.probeShrike(targetHost) else null)
-                        ?: LanDiscovery.discoverShrikeBridge(this@MainActivity, preferredHost = targetHost)
-                    if (probed == null) {
-                        recordHistory(doc.displayName, printOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
-                        return@launch
-                    }
-                    shrikeBridge = probed
-                    if (!probed.printerConnected) {
-                        recordHistory(doc.displayName, printOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Canon G2770 not detected on Shrike-Fi POWER port")))
-                        return@launch
-                    }
-                    probed
-                } else {
-                    null
-                }
-
-                val effectiveDpi = if (targetShrike != null) 600 else DocumentPrintPipeline.resolveEncodeDpi(snap, printOptions)
-                encoded = DocumentPrintPipeline.encodeDocumentToPwg(
-                    context = this@MainActivity,
-                    uri = uri,
-                    isPdf = doc.isPdf,
-                    options = printOptions,
-                    cancelFlag = cancelFlag,
-                    dpiOverride = effectiveDpi
-                ) { status ->
-                    printProgress = PrintProgressUi(true, 0.3f, status)
-                }
-
-                val res = if (targetShrike != null) {
-                    ShrikeWifiClient.printPwgJob(
-                        status = targetShrike,
-                        jobTitle = doc.displayName,
-                        pwgFile = encoded.combinedPwgFile,
-                        pageFiles = encoded.perPagePwgFiles,
-                        options = printOptions,
-                        cancelFlag = cancelFlag,
-                        onLog = { usbManager.log(it) }
-                    ) { sent, total, lbl ->
-                        val frac = if (total > 0) 0.35f + 0.65f * (sent.toFloat() / total) else 0.5f
-                        printProgress = PrintProgressUi(true, frac, lbl)
-                    }
-                } else {
-                    usbManager.printPwgJobFile(
-                        jobTitle = doc.displayName,
-                        pwgFile = encoded.combinedPwgFile,
-                        pageFiles = encoded.perPagePwgFiles,
-                        options = printOptions,
-                        cancelFlag = cancelFlag
-                    ) { sent, total, lbl ->
-                        val frac = if (total > 0) 0.35f + 0.65f * (sent.toFloat() / total) else 0.5f
-                        printProgress = PrintProgressUi(true, frac, lbl)
-                    }
-                }
-                val usedTransport = if (targetShrike != null) TransportPreference.SHRIKE_WIFI else printOptions.transport
-                recordHistory(doc.displayName, printOptions.copy(transport = usedTransport), encoded.combinedPwgFile.length(), res)
-                if (res.isSuccess && doc.isPdf && printOptions.pageSet == PageSet.ODD) {
-                    val oddPages = runCatching {
-                        PageSelector.selectZeroBasedPages(doc.pageCount, printOptions.pageRanges, PageSet.ODD, PageOrder.NORMAL)
-                    }.getOrDefault(emptyList())
-                    val evenPages = runCatching {
-                        PageSelector.selectZeroBasedPages(doc.pageCount, printOptions.pageRanges, PageSet.EVEN, PageOrder.REVERSE)
-                    }.getOrDefault(emptyList())
-                    if (evenPages.isNotEmpty()) {
-                        duplexOddPageWarning = oddPages.size > evenPages.size
-                        showDuplexDialog = true
-                    } else {
-                        printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
-                    }
-                } else if (res.isSuccess && printOptions.pageSet == PageSet.EVEN) {
-                    printOptions = printOptions.copy(pageSet = PageSet.ALL, pageOrder = PageOrder.NORMAL)
-                }
-            } catch (t: Throwable) {
-                recordHistory(doc.displayName, printOptions, 0L, Result.failure(t))
-            } finally {
-                powerLock.close()
-                encoded?.cleanup()
-                printProgress = PrintProgressUi(false)
-                activeCancelFlag = null
-            }
+            val uri = selectedUri ?: return@launch
+            val doc = selectedDoc ?: return@launch
+            val shrikeHost = shrikeBridge?.host ?: bridgeSettings.shrikeHost.trim()
+            DirectPrintService.startPrint(
+                context = this@MainActivity,
+                uri = uri,
+                displayName = doc.displayName,
+                isPdf = doc.isPdf,
+                pageCount = doc.pageCount,
+                fileSizeBytes = doc.fileSizeBytes,
+                options = printOptions,
+                shrikeHost = shrikeHost,
+                httpBaseUrl = bridgeSettings.httpBaseUrl,
+                httpUsername = bridgeSettings.httpUsername,
+                httpPassword = bridgeSettings.httpPassword
+            )
         }
-    }
-
-    private fun recordHistory(title: String, opts: PrintOptions, bytes: Long, res: Result<String>) {
-        val ok = res.isSuccess
-        val detail = res.getOrElse { it.message ?: "Print failed" }
-        statusMessage = if (ok) detail else "Error: $detail"
-        val item = PrintJobHistoryItem(
-            id = UUID.randomUUID().toString(),
-            title = title,
-            transportUsed = opts.transport.label,
-            summary = "${opts.paperSize.label} · ${opts.colorMode.label} · ${opts.pageSet.label} · ×${opts.copies}",
-            bytesSent = bytes,
-            status = if (ok) "done" else "error",
-            detail = detail
-        )
-        jobHistory = (listOf(item) + jobHistory).take(30)
     }
 
     private fun queryDisplayName(uri: Uri): String {

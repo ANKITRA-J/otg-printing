@@ -52,4 +52,11 @@ class PageSelectorTest {
             PageSelector.parseRangeSpec("abc", 10)
         }
     }
+
+    @Test
+    fun `formats remaining pages into compact resume range`() {
+        assertEquals("4-7", PageSelector.formatPageRangeSpec(listOf(4, 5, 6, 7)))
+        assertEquals("4, 6-8, 10", PageSelector.formatPageRangeSpec(listOf(10, 8, 6, 7, 4, 4)))
+        assertEquals("", PageSelector.formatPageRangeSpec(emptyList()))
+    }
 }

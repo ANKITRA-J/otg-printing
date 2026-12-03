@@ -218,6 +218,8 @@ fun CanonBridgeAppScreen(
     options: PrintOptions,
     printProgress: PrintProgressUi,
     lastStatusMessage: String?,
+    resumePageRange: String?,
+    needsPrinterReset: Boolean,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     themeMode: AppThemeMode,
@@ -245,6 +247,7 @@ fun CanonBridgeAppScreen(
     onPreviewPageChange: (Int) -> Unit,
     onOptionsChange: (PrintOptions) -> Unit,
     onStartPrint: () -> Unit,
+    onResumePrint: (String) -> Unit,
     onCancelPrint: () -> Unit,
     onDismissStatus: () -> Unit,
     onDismissDuplexDialog: () -> Unit,
@@ -406,6 +409,10 @@ fun CanonBridgeAppScreen(
                     GlobalActivityBanner(
                         printProgress = printProgress,
                         lastStatusMessage = lastStatusMessage,
+                        resumePageRange = resumePageRange,
+                        needsPrinterReset = needsPrinterReset,
+                        onResumePrint = onResumePrint,
+                        onResetPrinterConnection = onResetPrinterConnection,
                         onCancelPrint = onCancelPrint,
                         onDismissStatus = onDismissStatus
                     )
@@ -590,6 +597,10 @@ private fun AppleTabItem(
 private fun GlobalActivityBanner(
     printProgress: PrintProgressUi,
     lastStatusMessage: String?,
+    resumePageRange: String?,
+    needsPrinterReset: Boolean,
+    onResumePrint: (String) -> Unit,
+    onResetPrinterConnection: () -> Unit,
     onCancelPrint: () -> Unit,
     onDismissStatus: () -> Unit
 ) {
@@ -642,7 +653,8 @@ private fun GlobalActivityBanner(
     } else if (!lastStatusMessage.isNullOrBlank()) {
         val isErr = lastStatusMessage.startsWith("Error", ignoreCase = true) ||
             lastStatusMessage.startsWith("Failed", ignoreCase = true) ||
-            lastStatusMessage.startsWith("Could not", ignoreCase = true)
+            lastStatusMessage.startsWith("Could not", ignoreCase = true) ||
+            lastStatusMessage.startsWith("Stopped", ignoreCase = true)
         val isDone = lastStatusMessage.startsWith("Printed", ignoreCase = true)
         val bg = when {
             isErr -> palette.redTint
@@ -661,26 +673,73 @@ private fun GlobalActivityBanner(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
             ) {
-                Text(
-                    lastStatusMessage,
-                    fontSize = 13.sp,
-                    color = fg,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(onClick = onDismissStatus, modifier = Modifier.size(30.dp)) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Dismiss",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(16.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        lastStatusMessage,
+                        fontSize = 13.sp,
+                        color = fg,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
                     )
+                    IconButton(onClick = onDismissStatus, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Dismiss",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                if (resumePageRange != null || needsPrinterReset) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp, end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (resumePageRange != null) {
+                            Button(
+                                onClick = { onResumePrint(resumePageRange) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.blue,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 32.dp)
+                            ) {
+                                Text(
+                                    "Resume P.$resumePageRange",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        if (needsPrinterReset) {
+                            OutlinedButton(
+                                onClick = onResetPrinterConnection,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, fg.copy(alpha = 0.4f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = fg),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 32.dp)
+                            ) {
+                                Text(
+                                    "Reset Printer",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
