@@ -4,7 +4,9 @@ import com.canonbridge.g2770.bridge.LanDiscovery
 import com.canonbridge.g2770.model.ColorMode
 import com.canonbridge.g2770.model.MediaType
 import com.canonbridge.g2770.model.PaperSize
+import com.canonbridge.g2770.model.PrintJobHistoryItem
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrintStateStore
 import com.canonbridge.g2770.model.PrinterSnapshot
 import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.model.TransportPreference
@@ -161,5 +163,53 @@ class ProtocolTest {
         assertTrue(DocumentPrintPipeline.isPdfHeaderBytes("%PDF-1.7\n".toByteArray(StandardCharsets.US_ASCII)))
         assertFalse(DocumentPrintPipeline.isPdfHeaderBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00)))
         assertFalse(DocumentPrintPipeline.isPdfHeaderBytes("%PDF".toByteArray(StandardCharsets.US_ASCII)))
+    }
+
+    @Test
+    fun `ivec status classifier flags blocking hardware errors without false positives`() {
+        val okXml = """<cmd><ivec:contents><ivec:response>OK</ivec:response><ivec:operation_state>running</ivec:operation_state></ivec:contents></cmd>"""
+        val (okLog, okErr) = CanonIvecProtocol.inspectStatusReply(okXml.toByteArray(StandardCharsets.UTF_8))
+        assertNotNull(okLog)
+        assertNull(okErr)
+
+        val emptyXml = """<cmd><ivec:contents><ivec:operation_state>stopped</ivec:operation_state><ivec:detail>media_empty</ivec:detail><ivec:supportCode>1000</ivec:supportCode></ivec:contents></cmd>"""
+        val (_, paperErr) = CanonIvecProtocol.inspectStatusReply(emptyXml.toByteArray(StandardCharsets.UTF_8))
+        assertTrue(paperErr?.contains("out of paper", ignoreCase = true) == true)
+        assertTrue(paperErr?.contains("1000") == true)
+
+        val coverXml = """<cmd><ivec:contents><ivec:status>NG</ivec:status><ivec:detail>cover_open</ivec:detail><ivec:supportCode>1200</ivec:supportCode></ivec:contents></cmd>"""
+        val (_, coverErr) = CanonIvecProtocol.inspectStatusReply(coverXml.toByteArray(StandardCharsets.UTF_8))
+        assertTrue(coverErr?.contains("cover is open", ignoreCase = true) == true)
+
+        val jamXml = """<cmd><ivec:contents><ivec:operation_state>stopped</ivec:operation_state><ivec:detail>paper_jam</ivec:detail><ivec:supportCode>1300</ivec:supportCode></ivec:contents></cmd>"""
+        val (_, jamErr) = CanonIvecProtocol.inspectStatusReply(jamXml.toByteArray(StandardCharsets.UTF_8))
+        assertTrue(jamErr?.contains("jam", ignoreCase = true) == true)
+
+        val busyHealth = """{"ok":true,"service":"canon-g2770-shrike","fw_version":"1.1.4-shrike-fi","printer_connected":true,"paper_empty":true,"port_error":true,"job_active":true}"""
+        val h = LanDiscovery.parseShrikeHealthJson("192.168.1.9", 9101, busyHealth)
+        assertNotNull(h)
+        assertTrue(h!!.paperEmpty)
+        assertTrue(h.portError)
+        assertTrue(h.jobActive)
+    }
+
+    @Test
+    fun `job history json roundtrips safely across app restarts`() {
+        val items = listOf(
+            PrintJobHistoryItem(
+                id = "job-1",
+                title = "Ticket.pdf",
+                transportUsed = "Shrike-Fi Wi-Fi",
+                summary = "A4 · Color · All · ×1",
+                bytesSent = 102400L,
+                status = "done",
+                detail = "Printed via Shrike-Fi",
+                timestampMs = 1700000000000L
+            )
+        )
+        val encoded = PrintStateStore.encodeHistoryJson(items)
+        val decoded = PrintStateStore.decodeHistoryJson(encoded)
+        assertEquals(items, decoded)
+        assertTrue(PrintStateStore.decodeHistoryJson("not-json").isEmpty())
     }
 }

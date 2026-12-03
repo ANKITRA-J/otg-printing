@@ -8,6 +8,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
@@ -37,6 +38,7 @@ import com.canonbridge.g2770.model.PageSet
 import com.canonbridge.g2770.model.PaperSize
 import com.canonbridge.g2770.model.PrintJobHistoryItem
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrintStateStore
 import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
@@ -79,6 +81,7 @@ class MainActivity : ComponentActivity() {
     private var shrikeBridge by mutableStateOf<LanDiscovery.ShrikeBridgeStatus?>(null)
     private var isScanningShrike by mutableStateOf(false)
     private var shrikeNote by mutableStateOf<String?>(null)
+    private var batteryUnrestricted by mutableStateOf(true)
 
     private var pendingBridgeStart = false
     private var cachedImageFiles: List<File> = emptyList()
@@ -125,6 +128,8 @@ class MainActivity : ComponentActivity() {
         usbManager.startMonitoring()
         loadSavedSettings()
         consumedOutcomeId = prefs.getString("consumed_outcome_id", null)
+        jobHistory = PrintStateStore.loadHistory(this)
+        batteryUnrestricted = checkBatteryUnrestricted()
 
         phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
         if (phoneIp != null) {
@@ -154,6 +159,16 @@ class MainActivity : ComponentActivity() {
             restoreUiState(savedInstanceState)
         } else {
             handleIncomingIntent(intent)
+            if (selectedUri == null) {
+                PrintStateStore.loadResumeCheckpoint(this)?.let { cp ->
+                    val cpUri = Uri.fromFile(cp.file)
+                    printOptions = cp.toPrintOptions()
+                    statusMessage = cp.statusMessage
+                    resumePageRange = cp.resumeRange
+                    needsPrinterReset = cp.needsPrinterReset
+                    loadPdfDirectly(cpUri, cp.title, resetPrintSelection = false)
+                }
+            }
         }
 
         lifecycleScope.launch {
@@ -200,9 +215,7 @@ class MainActivity : ComponentActivity() {
                 resumePageRange = ev.resumePageRange
                 needsPrinterReset = ev.needsPrinterReset
                 ev.shrikeStatus?.let { shrikeBridge = it }
-                if (jobHistory.none { it.id == ev.historyItem.id }) {
-                    jobHistory = (listOf(ev.historyItem) + jobHistory).take(30)
-                }
+                jobHistory = PrintStateStore.loadHistory(this@MainActivity)
                 if (ev.showDuplexEvenDialog) {
                     duplexOddPageWarning = ev.duplexOddPageWarning
                     showDuplexDialog = true
@@ -276,10 +289,14 @@ class MainActivity : ComponentActivity() {
                         if (ok) {
                             needsPrinterReset = false
                             val pendingRange = resumePageRange
-                            statusMessage = if (pendingRange != null) {
+                            val nextMsg = if (pendingRange != null) {
                                 "Printer connection refreshed · tap Resume P.$pendingRange"
                             } else {
                                 "Printer connection refreshed"
+                            }
+                            statusMessage = nextMsg
+                            if (pendingRange != null) {
+                                PrintStateStore.updateResumeBannerMessage(this@MainActivity, nextMsg, needsPrinterReset = false)
                             }
                         } else {
                             statusMessage = "Could not reset printer connection"
@@ -308,6 +325,7 @@ class MainActivity : ComponentActivity() {
                     statusMessage = null
                     resumePageRange = null
                     needsPrinterReset = false
+                    PrintStateStore.clearResumeCheckpoint(this@MainActivity)
                 },
                 onDismissDuplexDialog = {
                     showDuplexDialog = false
@@ -338,13 +356,20 @@ class MainActivity : ComponentActivity() {
                     }.onFailure {
                         statusMessage = "Open Android Settings -> Printing -> Canon G2770 Print"
                     }
-                }
+                },
+                batteryUnrestricted = batteryUnrestricted,
+                onRequestBatteryExemption = { requestBatteryExemption() }
             )
         }
     }
 
     override fun onResume() {
         super.onResume()
+        batteryUnrestricted = checkBatteryUnrestricted()
+        val storedHistory = PrintStateStore.loadHistory(this)
+        if (storedHistory.isNotEmpty()) {
+            jobHistory = storedHistory
+        }
         phoneIp = LanDiscovery.inspectPhoneNetwork().phoneIp
         usbManager.refreshSync()
         if (usbManager.snapshot.value.usbAttached && usbManager.snapshot.value.permissionGranted) {
@@ -567,6 +592,7 @@ class MainActivity : ComponentActivity() {
             previewPageIndex = 0
             resumePageRange = null
             needsPrinterReset = false
+            PrintStateStore.clearResumeCheckpoint(this)
             printOptions = printOptions.copy(
                 pageSet = PageSet.ALL,
                 pageOrder = PageOrder.NORMAL,
@@ -623,6 +649,7 @@ class MainActivity : ComponentActivity() {
                 previewPageIndex = 0
                 resumePageRange = null
                 needsPrinterReset = false
+                PrintStateStore.clearResumeCheckpoint(this@MainActivity)
                 printOptions = printOptions.copy(
                     pageSet = PageSet.ALL,
                     pageOrder = PageOrder.NORMAL,
@@ -878,5 +905,26 @@ class MainActivity : ComponentActivity() {
         if (showMessage) {
             statusMessage = "Settings saved"
         }
+    }
+
+    private fun checkBatteryUnrestricted(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        return pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+    }
+
+    private fun requestBatteryExemption() {
+        val candidates = listOf(
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            },
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+        )
+        for (target in candidates) {
+            if (runCatching { startActivity(target) }.isSuccess) return
+        }
+        statusMessage = "Open Android Settings -> Apps -> Canon G2770 Print -> Battery -> Unrestricted"
     }
 }

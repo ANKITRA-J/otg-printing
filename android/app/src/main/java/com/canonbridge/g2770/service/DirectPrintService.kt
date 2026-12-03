@@ -27,6 +27,7 @@ import com.canonbridge.g2770.model.PageSet
 import com.canonbridge.g2770.model.PaperSize
 import com.canonbridge.g2770.model.PrintJobHistoryItem
 import com.canonbridge.g2770.model.PrintOptions
+import com.canonbridge.g2770.model.PrintStateStore
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
 import com.canonbridge.g2770.ui.PrintProgressUi
@@ -291,18 +292,19 @@ class DirectPrintService : Service() {
             }
 
             if (useShrikeWifi) {
-                val shrike = (if (preferredHost.isNotBlank()) LanDiscovery.probeShrike(preferredHost) else null)
-                    ?: LanDiscovery.discoverShrikeBridge(this, preferredHost = preferredHost)
+                val prep = LanDiscovery.resolveAndPrepareShrike(this, preferredHost = preferredHost)
+                val shrike = prep.getOrNull()
                 if (shrike == null) {
-                    emitOutcome("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
+                    emitOutcome(
+                        "Nozzle Check",
+                        testOptions.copy(transport = TransportPreference.SHRIKE_WIFI),
+                        0L,
+                        Result.failure(prep.exceptionOrNull() ?: IllegalStateException("Shrike-Fi unavailable"))
+                    )
                     return
                 }
                 discoveredShrike = shrike
                 activeShrikeHost = shrike.host
-                if (!shrike.printerConnected) {
-                    emitOutcome("Nozzle Check", testOptions.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Canon G2770 not detected on Shrike-Fi POWER port")), shrikeStatus = shrike)
-                    return
-                }
                 if (shrike.ifaceProto != 4) {
                     updateProgress(0.5f, "Printing nozzle check via Shrike-Fi...")
                     val hwRes = ShrikeWifiClient.runHardwareNozzleCheck(shrike) { BridgeLogStore.log(it) }
@@ -432,20 +434,34 @@ class DirectPrintService : Service() {
             }
 
             val targetShrike = if (useShrikeWifi) {
-                val probed = (if (preferredHost.isNotBlank()) LanDiscovery.probeShrike(preferredHost) else null)
-                    ?: LanDiscovery.discoverShrikeBridge(this, preferredHost = preferredHost)
-                if (probed == null) {
-                    emitOutcome(title, options.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi")))
+                val prep = LanDiscovery.resolveAndPrepareShrike(this, preferredHost = preferredHost)
+                val prepared = prep.getOrNull()
+                if (prepared == null) {
+                    emitOutcome(
+                        title,
+                        options.copy(transport = TransportPreference.SHRIKE_WIFI),
+                        0L,
+                        Result.failure(prep.exceptionOrNull() ?: IllegalStateException("Shrike-Fi unavailable"))
+                    )
                     return
                 }
-                discoveredShrike = probed
-                activeShrikeHost = probed.host
-                if (!probed.printerConnected) {
-                    emitOutcome(title, options.copy(transport = TransportPreference.SHRIKE_WIFI), 0L, Result.failure(IllegalStateException("Canon G2770 not detected on Shrike-Fi POWER port")), shrikeStatus = probed)
-                    return
-                }
-                probed
+                discoveredShrike = prepared
+                activeShrikeHost = prepared.host
+                prepared
             } else {
+                if (!usbReady) {
+                    emitOutcome(title, options, 0L, Result.failure(IllegalStateException("Printer not connected via USB-C or Shrike-Fi")))
+                    return
+                }
+                val (paperOut, portErr) = usbManager.checkPrePrintStatus()
+                if (paperOut) {
+                    emitOutcome(title, options, 0L, Result.failure(IllegalStateException("Printer out of paper — load paper in rear tray")))
+                    return
+                }
+                if (portErr) {
+                    BridgeLogStore.log("USB port error flagged before job; trying soft reset...")
+                    usbManager.sendSoftReset()
+                }
                 null
             }
 
@@ -520,7 +536,7 @@ class DirectPrintService : Service() {
                 resetPageSet = true
             }
 
-            emitOutcome(
+            val emitted = emitOutcome(
                 title = title,
                 opts = options.copy(transport = usedTransport),
                 bytes = encoded.combinedPwgFile.length(),
@@ -532,6 +548,23 @@ class DirectPrintService : Service() {
                 duplexOddPageWarning = oddWarning,
                 resetPageSetToAll = resetPageSet
             )
+            if (res.isSuccess) {
+                PrintStateStore.clearResumeCheckpoint(this)
+            } else if (resumeSpec != null) {
+                PrintStateStore.saveResumeCheckpoint(
+                    context = this,
+                    sourceFile = localCopy,
+                    fallbackUri = inputUri,
+                    title = title,
+                    isPdf = isPdf,
+                    pageCount = pageCount,
+                    sizeBytes = sizeBytes,
+                    options = options.copy(transport = usedTransport),
+                    resumeRange = resumeSpec,
+                    statusMessage = emitted.statusMessage,
+                    needsPrinterReset = emitted.needsPrinterReset
+                )
+            }
         } catch (t: Throwable) {
             emitOutcome(
                 title = title,
@@ -560,7 +593,7 @@ class DirectPrintService : Service() {
         showDuplexEvenDialog: Boolean = false,
         duplexOddPageWarning: Boolean = false,
         resetPageSetToAll: Boolean = false
-    ) {
+    ): DirectPrintOutcome {
         val ok = res.isSuccess
         val detail = res.getOrElse { it.message ?: "Print failed" }
         val statusMsg = when {
@@ -577,7 +610,8 @@ class DirectPrintService : Service() {
             status = if (ok) "done" else "error",
             detail = detail
         )
-        _outcome.value = DirectPrintOutcome(
+        PrintStateStore.appendHistory(this, item)
+        val outcomeObj = DirectPrintOutcome(
             eventId = item.id,
             statusMessage = statusMsg,
             historyItem = item,
@@ -588,7 +622,9 @@ class DirectPrintService : Service() {
             duplexOddPageWarning = duplexOddPageWarning,
             resetPageSetToAll = resetPageSetToAll
         )
+        _outcome.value = outcomeObj
         postResultNotification(title, statusMsg, ok)
+        return outcomeObj
     }
 
     private fun finishForeground() {

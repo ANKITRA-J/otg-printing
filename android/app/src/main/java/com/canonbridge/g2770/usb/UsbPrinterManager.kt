@@ -603,7 +603,7 @@ class UsbPrinterManager(context: Context) {
             val jobId = CanonIvecProtocol.DEFAULT_JOB_ID
             val copies = options.copies.coerceIn(1, 20)
 
-            drainBulkInStatus(conn, ep.bulkIn, 30)
+            drainBulkInStatus(conn, ep.bulkIn, 30, failOnError = false)
             log("Starting Canon IVEC job: ${options.paperSize.label}, ${pageFiles.size}p x$copies (${totalBytes / 1024} KB/copy)")
 
             for (copy in 1..copies) {
@@ -612,11 +612,11 @@ class UsbPrinterManager(context: Context) {
                     return Result.failure(IllegalStateException("Job canceled"))
                 }
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.startJob(jobId, jobTitle))
-                drainBulkInStatus(conn, ep.bulkIn, 120)
+                drainBulkInStatus(conn, ep.bulkIn, 120, failOnError = true, resetIfaceId = ep.iface.id)
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setJobConfiguration(jobId))
-                drainBulkInStatus(conn, ep.bulkIn, 80)
+                drainBulkInStatus(conn, ep.bulkIn, 80, failOnError = true, resetIfaceId = ep.iface.id)
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.setConfiguration(jobId, options))
-                drainBulkInStatus(conn, ep.bulkIn, 80)
+                drainBulkInStatus(conn, ep.bulkIn, 80, failOnError = true, resetIfaceId = ep.iface.id)
 
                 pageFiles.forEachIndexed { idx, file ->
                     if (cancelFlag.get()) {
@@ -642,7 +642,7 @@ class UsbPrinterManager(context: Context) {
                             sincePoll += n
                             if (sincePoll >= 524288L) {
                                 sincePoll = 0L
-                                drainBulkInStatus(conn, ep.bulkIn, 15)
+                                drainBulkInStatus(conn, ep.bulkIn, 15, failOnError = true, resetIfaceId = ep.iface.id)
                             }
                             val label = if (copies > 1) {
                                 "Printing copy $copy of $copies · Page ${idx + 1} of ${pageFiles.size}"
@@ -652,14 +652,14 @@ class UsbPrinterManager(context: Context) {
                             onProgress(sentBytes / copies, totalBytes, label)
                         }
                     }
-                    drainBulkInStatus(conn, ep.bulkIn, 150)
+                    drainBulkInStatus(conn, ep.bulkIn, 150, failOnError = true, resetIfaceId = ep.iface.id)
                     if (copy == 1 && idx < pageFiles.lastIndex) {
                         onPageSent?.invoke(idx)
                     }
                 }
 
                 writeBulkAll(conn, ep.bulkOut, CanonIvecProtocol.endJob(jobId))
-                drainBulkInStatus(conn, ep.bulkIn, 300)
+                drainBulkInStatus(conn, ep.bulkIn, 300, failOnError = true, resetIfaceId = ep.iface.id)
                 if (copy == 1 && pageFiles.isNotEmpty()) {
                     onPageSent?.invoke(pageFiles.lastIndex)
                 }
@@ -668,6 +668,34 @@ class UsbPrinterManager(context: Context) {
             return Result.success("Printed successfully (${sentBytes / 1024} KB)")
         } finally {
             conn.releaseInterface(ep.iface)
+        }
+    }
+
+    /**
+     * Fast pre-print USB GET_PORT_STATUS check returning (paperEmpty, portError).
+     */
+    suspend fun checkPrePrintStatus(): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
+        usbMutex.withLock {
+            val dev = findCandidatePrinter() ?: return@withContext (false to false)
+            if (!usbManager.hasPermission(dev)) return@withContext (false to false)
+            val ep = findAnyBidirOrOutPrinterInterface(dev) ?: return@withContext (false to false)
+            val conn = usbManager.openDevice(dev) ?: return@withContext (false to false)
+            try {
+                if (!claimAndSelectInterface(conn, ep.iface, "precheck")) {
+                    return@withContext (false to false)
+                }
+                try {
+                    val ps = queryPortStatus(conn, ep.iface.id)
+                    if (ps < 0) return@withContext (false to false)
+                    val paperEmpty = (ps and 0x20) != 0
+                    val portErr = (ps and 0x08) == 0
+                    paperEmpty to portErr
+                } finally {
+                    conn.releaseInterface(ep.iface)
+                }
+            } finally {
+                conn.close()
+            }
         }
     }
 
@@ -964,12 +992,20 @@ class UsbPrinterManager(context: Context) {
         }
     }
 
-    private fun drainBulkInStatus(conn: UsbDeviceConnection, epIn: UsbEndpoint?, timeoutMs: Int = 40) {
+    private fun drainBulkInStatus(
+        conn: UsbDeviceConnection,
+        epIn: UsbEndpoint?,
+        timeoutMs: Int = 40,
+        failOnError: Boolean = false,
+        resetIfaceId: Int = -1
+    ) {
         val data = readBulkOnce(conn, epIn, 2048, timeoutMs)
         if (data != null && data.isNotEmpty()) {
-            val parsed = CanonIvecProtocol.parseStatusXml(data)
-            if (parsed.supportCode.isNotBlank() || parsed.detail.isNotBlank() || parsed.operationState != "unknown") {
-                log("Printer IVEC: ${parsed.status} (${parsed.operationState}) ${parsed.detail} ${parsed.supportCode}".trim())
+            val (logMsg, fatalErr) = CanonIvecProtocol.inspectStatusReply(data)
+            if (logMsg != null) log(logMsg)
+            if (failOnError && fatalErr != null) {
+                if (resetIfaceId >= 0) softResetInterface(conn, resetIfaceId)
+                throw IllegalStateException(fatalErr)
             }
         }
     }

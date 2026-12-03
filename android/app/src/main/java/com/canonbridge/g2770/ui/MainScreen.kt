@@ -238,6 +238,7 @@ fun CanonBridgeAppScreen(
     shrikeBridge: LanDiscovery.ShrikeBridgeStatus?,
     isScanningShrike: Boolean,
     shrikeNote: String?,
+    batteryUnrestricted: Boolean,
     onPickFile: () -> Unit,
     onPickPhotos: () -> Unit,
     onGrantUsbPermission: () -> Unit,
@@ -257,7 +258,8 @@ fun CanonBridgeAppScreen(
     onScanForServer: () -> Unit,
     onScanForShrike: () -> Unit,
     onResetShrikePrinter: () -> Unit,
-    onOpenSystemPrintSettings: () -> Unit
+    onOpenSystemPrintSettings: () -> Unit,
+    onRequestBatteryExemption: () -> Unit
 ) {
     val palette = if (isDarkTheme) DarkPalette else LightPalette
     val colorScheme = if (isDarkTheme) {
@@ -460,7 +462,9 @@ fun CanonBridgeAppScreen(
                             onScanForServer = onScanForServer,
                             onScanForShrike = onScanForShrike,
                             onResetShrikePrinter = onResetShrikePrinter,
-                            onOpenPrintSettings = onOpenSystemPrintSettings
+                            onOpenPrintSettings = onOpenSystemPrintSettings,
+                            batteryUnrestricted = batteryUnrestricted,
+                            onRequestBatteryExemption = onRequestBatteryExemption
                         )
                     }
                 }
@@ -1711,7 +1715,9 @@ private fun SetupTab(
     onScanForServer: () -> Unit,
     onScanForShrike: () -> Unit,
     onResetShrikePrinter: () -> Unit,
-    onOpenPrintSettings: () -> Unit
+    onOpenPrintSettings: () -> Unit,
+    batteryUnrestricted: Boolean,
+    onRequestBatteryExemption: () -> Unit
 ) {
     val palette = LocalAppPalette.current
     var showShrikeConfig by remember { mutableStateOf(true) }
@@ -1773,6 +1779,56 @@ private fun SetupTab(
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
                 ) {
                     Text("Print Settings", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Background Power & Wi-Fi Reliability
+        Card(
+            colors = CardDefaults.cardColors(containerColor = palette.cardBg),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(0.5.dp, palette.divider)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Background Printing", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = palette.textPrimary)
+                    Surface(
+                        color = if (batteryUnrestricted) palette.greenTint else palette.orangeTint,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = if (batteryUnrestricted) "Unrestricted ✓" else "Battery Saver On",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (batteryUnrestricted) palette.greenText else palette.orange,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = if (batteryUnrestricted) {
+                        "Battery optimization is bypassed so multi-page Wi-Fi jobs finish cleanly with the screen off or app closed."
+                    } else {
+                        "Allow unrestricted battery usage so Android does not throttle Wi-Fi print streams when the screen turns off or app is closed."
+                    },
+                    fontSize = 14.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 20.sp
+                )
+                if (!batteryUnrestricted) {
+                    Button(
+                        onClick = onRequestBatteryExemption,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.blue, contentColor = Color.White),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
+                    ) {
+                        Text("Allow Unrestricted Background", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

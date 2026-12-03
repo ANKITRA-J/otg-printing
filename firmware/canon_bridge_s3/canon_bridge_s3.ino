@@ -4,6 +4,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include <lwip/sockets.h>
 
 #include "config.h"
 #include "bridge_protocol.h"
@@ -94,6 +95,32 @@ bool isRelayConfigured() {
     return true;
 }
 
+void drainStaleBulkInRing() {
+    uint8_t discard[256];
+    for (int i = 0; i < 16; i++) {
+        if (printerHost.readBulkIn(discard, sizeof(discard)) == 0) break;
+    }
+}
+
+void configureLanSocketKeepalive(WiFiClient &client) {
+    int fd = client.fd();
+    if (fd < 0) return;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    int idleSec = 10;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idleSec, sizeof(idleSec));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvlSec = 5;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvlSec, sizeof(intvlSec));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
 void sendLanFrame(uint8_t op, const uint8_t *payload, uint32_t len) {
     if (!lanClient || !lanClient.connected()) return;
     uint8_t hdr[5] = {
@@ -135,6 +162,7 @@ void sendLanErrorAndClose(const char *msg) {
     lanBytesSent = 0;
     lanUsbFailed = false;
     lanUsbErrDetail = "";
+    lastPortStatus = -1;
     if (abortedMidStream) {
         Serial.println("[LAN] Mid-job error -> issuing USB SOFT_RESET to recover printer");
         printerHost.softReset();
@@ -158,6 +186,7 @@ void resetLanSession() {
     lanBytesSent = 0;
     lanUsbFailed = false;
     lanUsbErrDetail = "";
+    lastPortStatus = -1;
     if (abortedMidStream) {
         Serial.println("[LAN] Client disconnected mid-stream -> issuing USB SOFT_RESET to eject/recover printer");
         printerHost.softReset();
@@ -307,7 +336,11 @@ void startLanServersIfNeeded() {
         });
         lanHttpServer.on("/api/reset", HTTP_POST, []() {
             resetLanSession();
+            jobActive = false;
+            pendingJobEnd = false;
+            activeJobId = "";
             bool ok = printerHost.softReset();
+            drainStaleBulkInRing();
             StaticJsonDocument<128> doc;
             doc["ok"] = ok;
             String out;
@@ -574,6 +607,8 @@ bool pollLanStream() {
             }
             lanClient = incoming;
             lanClient.setNoDelay(true);
+            configureLanSocketKeepalive(lanClient);
+            drainStaleBulkInRing();
             lanJobActive = true;
             printerHost.setBulkInActive(true);
             lanFlushOnly = false;
@@ -591,6 +626,13 @@ bool pollLanStream() {
         }
     }
     if (!lanJobActive) return work;
+
+    if (!lanClient.connected() && lanClient.available() == 0) {
+        Serial.printf("[LAN] Client disconnected bytes=%lu\n", (unsigned long)lanBytesSent);
+        lastLanErr = "Client closed TCP mid-job";
+        resetLanSession();
+        return true;
+    }
 
     if (lanUsbFailed) {
         sendLanErrorAndClose(lanUsbErrDetail.length() > 0 ? lanUsbErrDetail.c_str() : "USB Bulk OUT failed");
@@ -625,6 +667,7 @@ bool pollLanStream() {
                 lanState = LAN_WAIT_HDR;
                 lanBytesSent = 0;
                 lanEndCompleted = true;
+                lastPortStatus = -1;
                 lanLastActivityMs = millis();
             }
             work = true;

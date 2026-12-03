@@ -98,6 +98,54 @@ object CanonIvecProtocol {
         )
     }
 
+    fun fatalErrorReason(st: IvecStatus): String? {
+        val detailLow = st.detail.lowercase(Locale.US)
+        val opLow = st.operationState.lowercase(Locale.US)
+        val stLow = st.status.lowercase(Locale.US)
+        val code = st.supportCode.trim()
+
+        val explicitError = opLow in setOf("ng", "stopped", "error", "aborted", "canceled") ||
+            stLow == "ng" ||
+            "media_empty" in detailLow ||
+            "paper_out" in detailLow ||
+            "paper_jam" in detailLow ||
+            "media_jam" in detailLow ||
+            "cover_open" in detailLow ||
+            "door_open" in detailLow ||
+            "hardware_error" in detailLow ||
+            "service_call" in detailLow ||
+            "not_support" in detailLow ||
+            code in setOf("1000", "1200", "1300", "1303", "1304")
+        if (!explicitError) return null
+
+        return when {
+            code == "1000" || "media_empty" in detailLow || "paper_out" in detailLow ->
+                "Printer out of paper (Support Code ${code.ifBlank { "1000" }})"
+            code == "1200" || "cover_open" in detailLow || "door_open" in detailLow ->
+                "Printer cover is open (Support Code ${code.ifBlank { "1200" }})"
+            code.startsWith("13") || "paper_jam" in detailLow || "media_jam" in detailLow ->
+                "Paper jam detected (Support Code ${code.ifBlank { "1300" }})"
+            else -> {
+                val parts = buildList {
+                    if (detailLow.isNotBlank() && detailLow != "unknown") add(detailLow)
+                    if (code.isNotBlank()) add("code $code")
+                    if (isEmpty() && opLow != "unknown") add(opLow)
+                }
+                "Printer reported error: ${parts.joinToString(" · ").ifBlank { "stopped" }}"
+            }
+        }
+    }
+
+    fun inspectStatusReply(raw: ByteArray): Pair<String?, String?> {
+        val st = parseStatusXml(raw)
+        val logMsg = if (st.supportCode.isNotBlank() || st.detail.isNotBlank() || st.operationState != "unknown") {
+            "Printer IVEC: ${st.status} (${st.operationState}) ${st.detail} ${st.supportCode}".trim()
+        } else {
+            null
+        }
+        return logMsg to fatalErrorReason(st)
+    }
+
     private fun extractTag(text: String, tag: String): String? {
         val m = Regex("""<(?:\w+:)?$tag[^>]*>(.*?)</(?:\w+:)?$tag>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(text)

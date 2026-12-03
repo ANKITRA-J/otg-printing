@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -93,6 +95,9 @@ object ShrikeWifiClient {
         .readTimeout(4, TimeUnit.SECONDS)
         .build()
 
+    // Serialize direct TCP :9102 jobs across DirectPrintService and Android CanonPrintService.
+    private val streamMutex = Mutex()
+
     suspend fun sendSoftReset(host: String, httpPort: Int = LanDiscovery.SHRIKE_HTTP_PORT): Boolean =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -118,27 +123,34 @@ object ShrikeWifiClient {
         if (!status.printerConnected) {
             return@withContext Result.failure(IllegalStateException("Printer not connected to Shrike-Fi"))
         }
-        runCatching {
-            val socket = Socket()
-            socket.tcpNoDelay = true
-            socket.keepAlive = true
-            socket.sendBufferSize = 65536
-            socket.connect(InetSocketAddress(status.host, status.streamPort), 4000)
-            socket.soTimeout = 180000
-            socket.use { sock ->
-                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 65536))
-                val inp = DataInputStream(BufferedInputStream(sock.getInputStream(), 8192))
+        streamMutex.withLock {
+            runCatching {
+                val socket = Socket()
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.sendBufferSize = 65536
+                socket.connect(InetSocketAddress(status.host, status.streamPort), 4000)
+                socket.soTimeout = 180000
+                socket.use { sock ->
+                    val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 65536))
+                    val inp = DataInputStream(BufferedInputStream(sock.getInputStream(), 8192))
 
-                if (status.ifaceProto == 4) {
-                    sendViaIppStream(out, inp, jobTitle, pwgFile, options, cancelFlag, onLog, onProgress)
-                } else {
-                    sendViaCanonIvecStream(out, inp, jobTitle, pageFiles, options, cancelFlag, onLog, onPageSent, onProgress)
+                    try {
+                        if (status.ifaceProto == 4) {
+                            sendViaIppStream(out, inp, jobTitle, pwgFile, options, cancelFlag, onLog, onProgress)
+                        } else {
+                            sendViaCanonIvecStream(out, inp, jobTitle, pageFiles, options, cancelFlag, onLog, onPageSent, onProgress)
+                        }
+                    } catch (t: Throwable) {
+                        sendSoftResetFrame(out)
+                        throw t
+                    }
                 }
-            }
-        }.fold(
-            onSuccess = { it },
-            onFailure = { err -> Result.failure(err) }
-        )
+            }.fold(
+                onSuccess = { it },
+                onFailure = { err -> Result.failure(err) }
+            )
+        }
     }
 
     suspend fun runHardwareNozzleCheck(
@@ -151,7 +163,8 @@ object ShrikeWifiClient {
         if (status.ifaceProto == 4) {
             return@withContext Result.failure(IllegalStateException("Shrike-Fi opened IPP-only interface; using PWG nozzle page"))
         }
-        runCatching {
+        streamMutex.withLock {
+            runCatching {
             val socket = Socket()
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(status.host, status.streamPort), 4000)
@@ -196,10 +209,11 @@ object ShrikeWifiClient {
                 endAndWaitDone(out, inp)
                 Result.success("Printed Canon nozzle check via Shrike-Fi")
             }
-        }.fold(
-            onSuccess = { it },
-            onFailure = { err -> Result.failure(err) }
-        )
+            }.fold(
+                onSuccess = { it },
+                onFailure = { err -> Result.failure(err) }
+            )
+        }
     }
 
     private fun sendViaCanonIvecStream(
@@ -423,9 +437,10 @@ object ShrikeWifiClient {
 
     private fun logIvecReplies(replies: List<ByteArray>, onLog: (String) -> Unit) {
         for (raw in replies) {
-            val st = CanonIvecProtocol.parseStatusXml(raw)
-            if (st.supportCode.isNotBlank() || st.detail.isNotBlank() || st.operationState != "unknown") {
-                onLog("Printer IVEC: ${st.status} (${st.operationState}) ${st.detail} ${st.supportCode}".trim())
+            val (logMsg, fatalErr) = CanonIvecProtocol.inspectStatusReply(raw)
+            if (logMsg != null) onLog(logMsg)
+            if (fatalErr != null) {
+                throw IllegalStateException(fatalErr)
             }
         }
     }

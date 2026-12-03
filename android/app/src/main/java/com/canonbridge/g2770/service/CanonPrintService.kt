@@ -255,20 +255,24 @@ class CanonPrintService : PrintService() {
 
                 val shrike = if (!usbReady) {
                     val preferred = cachedShrike?.host ?: prefs.getString("shrike_host", "").orEmpty()
-                    val resolved = (if (preferred.isNotBlank()) LanDiscovery.probeShrike(preferred) else null)
-                        ?: LanDiscovery.discoverShrikeBridge(applicationContext, preferredHost = preferred)
+                    val prep = LanDiscovery.resolveAndPrepareShrike(applicationContext, preferredHost = preferred)
+                    val resolved = prep.getOrNull()
+                    if (resolved == null) {
+                        printJob.fail(prep.exceptionOrNull()?.message ?: "Connect USB-C cable or Shrike-Fi on Wi-Fi")
+                        return@launch
+                    }
                     cachedShrike = resolved
                     resolved
                 } else {
+                    val (paperOut, portErr) = usbManager.checkPrePrintStatus()
+                    if (paperOut) {
+                        printJob.fail("Printer out of paper — load paper in rear tray")
+                        return@launch
+                    }
+                    if (portErr) {
+                        usbManager.sendSoftReset()
+                    }
                     null
-                }
-
-                if (!usbReady && (shrike == null || !shrike.printerConnected)) {
-                    printJob.fail(
-                        if (shrike == null) "Connect USB-C cable or Shrike-Fi on Wi-Fi"
-                        else "Plug Canon G2770 into Shrike-Fi POWER port"
-                    )
-                    return@launch
                 }
 
                 val effectiveDpi = if (usbReady) DocumentPrintPipeline.resolveEncodeDpi(snap, opts) else 600

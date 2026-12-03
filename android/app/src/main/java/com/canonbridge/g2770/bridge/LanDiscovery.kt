@@ -119,6 +119,43 @@ object LanDiscovery {
     suspend fun probeShrike(host: String, port: Int = SHRIKE_HTTP_PORT): ShrikeBridgeStatus? =
         withContext(Dispatchers.IO) { probeShrikeSync(host, port) }
 
+    /**
+     * Resolves Shrike-Fi on Wi-Fi, automatically sends /api/reset if it reports a wedged job or
+     * USB port error from an earlier abort, and validates printer + paper readiness before rendering.
+     */
+    suspend fun resolveAndPrepareShrike(
+        context: Context,
+        preferredHost: String = "",
+        port: Int = SHRIKE_HTTP_PORT,
+        allowAutoReset: Boolean = true
+    ): Result<ShrikeBridgeStatus> {
+        var status = (if (preferredHost.isNotBlank()) probeShrike(preferredHost, port) else null)
+            ?: discoverShrikeBridge(context, preferredHost = preferredHost, port = port)
+            ?: return Result.failure(IllegalStateException("Shrike-Fi not found on Wi-Fi"))
+
+        if (allowAutoReset && status.printerConnected && (status.jobActive || status.portError)) {
+            BridgeLogStore.log("Shrike-Fi reported busy/error state before job; auto-resetting...")
+            if (ShrikeWifiClient.sendSoftReset(status.host, status.httpPort)) {
+                delay(350)
+                probeShrike(status.host, status.httpPort)?.let { status = it }
+            }
+        }
+
+        if (!status.printerConnected) {
+            return Result.failure(IllegalStateException("Canon G2770 not detected on Shrike-Fi POWER port"))
+        }
+        if (status.paperEmpty) {
+            return Result.failure(IllegalStateException("Printer out of paper — load paper in rear tray"))
+        }
+        if (status.portError) {
+            return Result.failure(IllegalStateException("Printer reports an error (check cover, ink, or paper) — tap Reset Printer"))
+        }
+        if (status.jobActive) {
+            return Result.failure(IllegalStateException("Shrike-Fi is busy with an active job — wait a few seconds or tap Reset Printer"))
+        }
+        return Result.success(status)
+    }
+
     internal fun parseShrikeHealthJson(host: String, httpPort: Int, rawJson: String): ShrikeBridgeStatus? {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
         if (!obj.optBoolean("ok", false)) return null
