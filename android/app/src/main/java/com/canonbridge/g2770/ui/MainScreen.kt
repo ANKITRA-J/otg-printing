@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -236,6 +237,7 @@ fun CanonBridgeAppScreen(
     isScanningShrike: Boolean,
     shrikeNote: String?,
     onPickFile: () -> Unit,
+    onPickPhotos: () -> Unit,
     onGrantUsbPermission: () -> Unit,
     onRefreshPrinter: () -> Unit,
     onResetPrinterConnection: () -> Unit,
@@ -423,6 +425,7 @@ fun CanonBridgeAppScreen(
                             onScanShrike = onScanForShrike,
                             onTestPage = onPrintTestPage,
                             onPickFile = onPickFile,
+                            onPickPhotos = onPickPhotos,
                             onPreviewPageChange = onPreviewPageChange,
                             onOptionsChange = onOptionsChange,
                             onStartPrint = onStartPrint
@@ -937,6 +940,7 @@ private fun PrintTab(
     onScanShrike: () -> Unit,
     onTestPage: () -> Unit,
     onPickFile: () -> Unit,
+    onPickPhotos: () -> Unit,
     onPreviewPageChange: (Int) -> Unit,
     onOptionsChange: (PrintOptions) -> Unit,
     onStartPrint: () -> Unit
@@ -988,7 +992,7 @@ private fun PrintTab(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (highlightPicker) palette.blueTint else palette.canvasBg)
-                        .clickable(onClick = onPickFile)
+                        .clickable(enabled = !busy, onClick = onPickFile)
                         .padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1009,7 +1013,7 @@ private fun PrintTab(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = selectedDoc?.displayName ?: "Select File",
+                            text = selectedDoc?.displayName ?: "Select PDF or Photos",
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp,
                             color = if (highlightPicker) palette.blue else palette.textPrimary,
@@ -1035,11 +1039,52 @@ private fun PrintTab(
                                 "Image"
                             }
                         } else {
-                            "PDF or image"
+                            "PDFs or multiple photos (auto-converted to PDF)"
                         }
                         Text(sub, fontSize = 13.sp, color = palette.textSecondary, style = TabularNumStyle)
                     }
                     Icon(Icons.Default.ChevronRight, contentDescription = null, tint = palette.textSecondary)
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onPickPhotos,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoLibrary,
+                            contentDescription = null,
+                            tint = palette.blue,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Photos", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.blue)
+                    }
+                    OutlinedButton(
+                        onClick = onPickFile,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.UploadFile,
+                            contentDescription = null,
+                            tint = palette.blue,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("PDF / File", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.blue)
+                    }
                 }
 
                 if (previewBitmap != null) {

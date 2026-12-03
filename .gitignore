@@ -14,4 +14,4 @@ android/.idea/
 *.jks
 *.keystore
 releases/*.apk
-!releases/CanonG2770Print-v1.0.7.apk
+!releases/CanonG2770Print-v1.0.8.apk

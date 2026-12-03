@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
@@ -44,11 +45,15 @@ import com.canonbridge.g2770.ui.BridgeSettingsUi
 import com.canonbridge.g2770.ui.CanonBridgeAppScreen
 import com.canonbridge.g2770.ui.PrintProgressUi
 import com.canonbridge.g2770.usb.UsbPrinterManager
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbPrinterManager
@@ -76,6 +81,10 @@ class MainActivity : ComponentActivity() {
 
     private var activeCancelFlag: AtomicBoolean? = null
     private var pendingBridgeStart = false
+    private var cachedImageFiles: List<File> = emptyList()
+    private var generatedImagePdf: File? = null
+    private var importedImageDisplayName: String = "Photos.pdf"
+    private var imagePdfRebuildJob: Job? = null
 
     private val openDocLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -84,6 +93,15 @@ class MainActivity : ComponentActivity() {
             }
             activeTab = 0
             loadDocument(uri, resetPrintSelection = true)
+        }
+    }
+
+    private val pickPhotosLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(20)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            activeTab = 0
+            importImageUrisAsPdf(uris)
         }
     }
 
@@ -189,7 +207,12 @@ class MainActivity : ComponentActivity() {
                 isScanningShrike = isScanningShrike,
                 shrikeNote = shrikeNote,
                 onPickFile = {
-                    openDocLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png", "image/*"))
+                    openDocLauncher.launch(arrayOf("application/pdf", "image/*"))
+                },
+                onPickPhotos = {
+                    pickPhotosLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
                 },
                 onGrantUsbPermission = { usbManager.requestPermissionIfNeeded() },
                 onRefreshPrinter = {
@@ -226,7 +249,14 @@ class MainActivity : ComponentActivity() {
                     previewPageIndex = newIdx
                     refreshPreview()
                 },
-                onOptionsChange = { printOptions = it },
+                onOptionsChange = { updated ->
+                    val layoutChanged = cachedImageFiles.isNotEmpty() &&
+                        (updated.paperSize != printOptions.paperSize || updated.fitToPage != printOptions.fitToPage)
+                    printOptions = updated
+                    if (layoutChanged) {
+                        rebuildPdfFromCachedImages(updated)
+                    }
+                },
                 onStartPrint = { startPrintJob() },
                 onCancelPrint = {
                     activeCancelFlag?.set(true)
@@ -292,6 +322,8 @@ class MainActivity : ComponentActivity() {
         outState.putInt("active_tab", activeTab)
         outState.putString("selected_uri", selectedUri?.toString())
         outState.putInt("preview_page_index", previewPageIndex)
+        outState.putStringArrayList("imported_img_paths", ArrayList(cachedImageFiles.map { it.absolutePath }))
+        outState.putString("imported_img_name", importedImageDisplayName)
         outState.putString("opt_paper", printOptions.paperSize.id)
         outState.putString("opt_media", printOptions.mediaType.id)
         outState.putString("opt_color", printOptions.colorMode.name)
@@ -326,9 +358,26 @@ class MainActivity : ComponentActivity() {
                 TransportPreference.valueOf(state.getString("opt_transport").orEmpty())
             }.getOrDefault(TransportPreference.AUTO)
         )
+        val savedImgPaths = state.getStringArrayList("imported_img_paths")
+            ?.map { File(it) }
+            ?.filter { it.isFile && it.length() > 0L }
+            .orEmpty()
+        importedImageDisplayName = state.getString("imported_img_name").orEmpty().ifBlank { "Photos.pdf" }
+        cachedImageFiles = savedImgPaths
         state.getString("selected_uri")?.let { rawUri ->
-            runCatching { Uri.parse(rawUri) }.getOrNull()?.let { restoredUri ->
-                loadDocument(restoredUri, resetPrintSelection = false)
+            val parsed = runCatching { Uri.parse(rawUri) }.getOrNull()
+            if (parsed != null) {
+                if (savedImgPaths.isNotEmpty() && parsed.scheme == "file") {
+                    val f = parsed.path?.let { File(it) }
+                    if (f != null && f.isFile) {
+                        generatedImagePdf = f
+                        loadPdfDirectly(parsed, importedImageDisplayName, resetPrintSelection = false)
+                    } else {
+                        rebuildPdfFromCachedImages(printOptions)
+                    }
+                } else {
+                    loadDocument(parsed, resetPrintSelection = false)
+                }
             }
         }
     }
@@ -360,6 +409,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        imagePdfRebuildJob?.cancel()
+        if (!isChangingConfigurations) {
+            clearImportedImageCache()
+        }
         usbManager.stopMonitoring()
         previewBitmap?.recycle()
         super.onDestroy()
@@ -390,12 +443,22 @@ class MainActivity : ComponentActivity() {
                 } else {
                     intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                 }
-                val uri = streamList?.firstOrNull() ?: extractFirstClipUri(intent)
-                if (uri != null) {
-                    loadDocument(uri, resetPrintSelection = true)
-                    if ((streamList?.size ?: 0) > 1) {
-                        statusMessage = "Loaded first file (${streamList?.size} shared)"
+                val uris = (streamList ?: extractAllClipUris(intent)).filterNotNull()
+                if (uris.size > 1) {
+                    lifecycleScope.launch {
+                        val firstIsPdf = withContext(Dispatchers.IO) {
+                            val name = queryDisplayName(uris.first())
+                            DocumentPrintPipeline.isPdfDocument(contentResolver, uris.first(), name)
+                        }
+                        if (firstIsPdf) {
+                            loadDocument(uris.first(), resetPrintSelection = true)
+                            statusMessage = "Loaded first PDF (${uris.size} shared)"
+                        } else {
+                            importImageUrisAsPdf(uris)
+                        }
                     }
+                } else if (uris.size == 1) {
+                    loadDocument(uris.first(), resetPrintSelection = true)
                 } else {
                     statusMessage = "Share a PDF or image file to print"
                 }
@@ -416,15 +479,43 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun extractFirstClipUri(intent: Intent): Uri? {
-        val clip = intent.clipData ?: return null
+    private fun extractFirstClipUri(intent: Intent): Uri? = extractAllClipUris(intent).firstOrNull()
+
+    private fun extractAllClipUris(intent: Intent): List<Uri> {
+        val clip = intent.clipData ?: return emptyList()
+        val out = mutableListOf<Uri>()
         for (i in 0 until clip.itemCount) {
-            clip.getItemAt(i)?.uri?.let { return it }
+            clip.getItemAt(i)?.uri?.let { out.add(it) }
         }
-        return null
+        return out
+    }
+
+    private fun clearImportedImageCache() {
+        cachedImageFiles.forEach { runCatching { it.delete() } }
+        cachedImageFiles = emptyList()
+        generatedImagePdf?.let { runCatching { it.delete() } }
+        generatedImagePdf = null
     }
 
     private fun loadDocument(uri: Uri, resetPrintSelection: Boolean) {
+        lifecycleScope.launch {
+            val (name, isPdf) = withContext(Dispatchers.IO) {
+                val display = queryDisplayName(uri)
+                val pdf = runCatching {
+                    DocumentPrintPipeline.isPdfDocument(contentResolver, uri, display)
+                }.getOrDefault(false)
+                display to pdf
+            }
+            if (isPdf) {
+                clearImportedImageCache()
+                loadPdfDirectly(uri, name, resetPrintSelection)
+            } else {
+                importImageUrisAsPdf(listOf(uri), forcedDisplayName = name)
+            }
+        }
+    }
+
+    private fun loadPdfDirectly(uri: Uri, knownName: String?, resetPrintSelection: Boolean) {
         selectedUri = uri
         if (resetPrintSelection) {
             previewPageIndex = 0
@@ -436,7 +527,7 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             runCatching {
-                val name = queryDisplayName(uri)
+                val name = knownName ?: withContext(Dispatchers.IO) { queryDisplayName(uri) }
                 val meta = DocumentPrintPipeline.inspectDocument(this@MainActivity, uri, name)
                 selectedDoc = meta
                 previewPageIndex = previewPageIndex.coerceIn(0, (meta.pageCount - 1).coerceAtLeast(0))
@@ -451,6 +542,85 @@ class MainActivity : ComponentActivity() {
                 previewBitmap = null
                 old?.recycle()
                 statusMessage = "Failed to open file: ${err.message}"
+            }
+        }
+    }
+
+    private fun importImageUrisAsPdf(uris: List<Uri>, forcedDisplayName: String? = null) {
+        if (uris.isEmpty()) return
+        imagePdfRebuildJob?.cancel()
+        imagePdfRebuildJob = lifecycleScope.launch {
+            try {
+                printProgress = PrintProgressUi(true, 0.25f, if (uris.size == 1) "Converting photo to PDF..." else "Converting ${uris.size} photos to PDF...")
+                val cached = DocumentPrintPipeline.cacheImagesToTempFiles(this@MainActivity, uris)
+                val baseName = when {
+                    !forcedDisplayName.isNullOrBlank() -> {
+                        val stripped = forcedDisplayName.substringBeforeLast('.', forcedDisplayName)
+                        "$stripped.pdf"
+                    }
+                    uris.size == 1 -> {
+                        val raw = withContext(Dispatchers.IO) { queryDisplayName(uris.first()) }
+                        "${raw.substringBeforeLast('.', raw)}.pdf"
+                    }
+                    else -> "${uris.size} Photos.pdf"
+                }
+                val pdfFile = DocumentPrintPipeline.buildPdfFromImageFiles(this@MainActivity, cached, printOptions)
+                clearImportedImageCache()
+                cachedImageFiles = cached
+                generatedImagePdf = pdfFile
+                importedImageDisplayName = baseName
+                val pdfUri = Uri.fromFile(pdfFile)
+                selectedUri = pdfUri
+                previewPageIndex = 0
+                printOptions = printOptions.copy(
+                    pageSet = PageSet.ALL,
+                    pageOrder = PageOrder.NORMAL,
+                    pageRanges = ""
+                )
+                selectedDoc = DocumentPrintPipeline.DocumentMetadata(
+                    displayName = baseName,
+                    isPdf = true,
+                    pageCount = cached.size,
+                    fileSizeBytes = pdfFile.length()
+                )
+                statusMessage = if (cached.size == 1) "Photo converted to PDF for printing" else "${cached.size} photos converted to PDF"
+                refreshPreview()
+            } catch (t: Throwable) {
+                selectedUri = null
+                selectedDoc = null
+                val old = previewBitmap
+                previewBitmap = null
+                old?.recycle()
+                statusMessage = "Failed to import image: ${t.message}"
+            } finally {
+                printProgress = PrintProgressUi(false)
+            }
+        }
+    }
+
+    private fun rebuildPdfFromCachedImages(optionsForLayout: PrintOptions) {
+        val sources = cachedImageFiles
+        if (sources.isEmpty()) return
+        imagePdfRebuildJob?.cancel()
+        imagePdfRebuildJob = lifecycleScope.launch {
+            runCatching {
+                val newPdf = DocumentPrintPipeline.buildPdfFromImageFiles(this@MainActivity, sources, optionsForLayout)
+                val oldPdf = generatedImagePdf
+                generatedImagePdf = newPdf
+                if (oldPdf != null && oldPdf != newPdf) {
+                    runCatching { oldPdf.delete() }
+                }
+                val pdfUri = Uri.fromFile(newPdf)
+                selectedUri = pdfUri
+                selectedDoc = DocumentPrintPipeline.DocumentMetadata(
+                    displayName = importedImageDisplayName,
+                    isPdf = true,
+                    pageCount = sources.size,
+                    fileSizeBytes = newPdf.length()
+                )
+                refreshPreview()
+            }.onFailure { err ->
+                statusMessage = "Failed to update photo layout: ${err.message}"
             }
         }
     }
@@ -573,12 +743,21 @@ class MainActivity : ComponentActivity() {
 
     private fun startPrintJob() {
         if (printProgress.active) return
-        val uri = selectedUri ?: return
-        val doc = selectedDoc ?: return
         val cancelFlag = AtomicBoolean(false)
         activeCancelFlag = cancelFlag
 
         lifecycleScope.launch {
+            if (imagePdfRebuildJob?.isActive == true) {
+                imagePdfRebuildJob?.join()
+            }
+            val uri = selectedUri ?: run {
+                activeCancelFlag = null
+                return@launch
+            }
+            val doc = selectedDoc ?: run {
+                activeCancelFlag = null
+                return@launch
+            }
             if (printOptions.transport == TransportPreference.CLOUD_BRIDGE) {
                 try {
                     printProgress = PrintProgressUi(true, 0.35f, "Uploading to remote printer...")

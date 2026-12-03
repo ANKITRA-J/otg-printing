@@ -71,7 +71,7 @@ object ShrikeWifiClient {
             val socket = Socket()
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(status.host, status.streamPort), 4000)
-            socket.soTimeout = 30000
+            socket.soTimeout = 180000
             socket.use { sock ->
                 val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 32768))
                 val inp = DataInputStream(BufferedInputStream(sock.getInputStream(), 8192))

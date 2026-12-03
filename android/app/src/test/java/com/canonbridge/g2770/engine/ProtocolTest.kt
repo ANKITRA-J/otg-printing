@@ -155,4 +155,11 @@ class ProtocolTest {
         val relayJson = """{"ok": true, "service": "relay"}"""
         assertNull(LanDiscovery.parseShrikeHealthJson("192.168.1.6", 9101, relayJson))
     }
+
+    @Test
+    fun `pdf header magic byte detection handles extensionless streams`() {
+        assertTrue(DocumentPrintPipeline.isPdfHeaderBytes("%PDF-1.7\n".toByteArray(StandardCharsets.US_ASCII)))
+        assertFalse(DocumentPrintPipeline.isPdfHeaderBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00)))
+        assertFalse(DocumentPrintPipeline.isPdfHeaderBytes("%PDF".toByteArray(StandardCharsets.US_ASCII)))
+    }
 }

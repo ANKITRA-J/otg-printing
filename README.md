@@ -15,6 +15,7 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 - **Full Native Print Controls:**
   - **Paper Sizes:** A4, A4 Borderless, 4" × 6", 4" × 6" Borderless, 5" × 7", 5" × 7" Borderless, Letter, A5, Legal (native Canon `cnijfilter2` `600 DPI` raster geometry).
   - **Media Types:** Plain Paper, Photo Paper Plus Glossy II, Glossy Photo Paper, Matte Photo Paper, Photo Paper, High Resolution Paper.
+  - **Photos & Multi-Image Printing:** Native Android **Photos** picker (`PickMultipleVisualMedia`, up to 20 images at once) plus Share/Files import supporting JPG, PNG, WEBP, HEIC/HEIF, automatically normalized (EXIF rotation, safe memory decode) and converted into a standard printable multi-page PDF matching your selected paper size and `Scale to Fit` / Fill setting.
   - **Color & Layout:** Color & Black & White, Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **All / Odd / Even** with guided manual **2-pass duplex wizard**, official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`) over USB-C and Shrike-Fi Wi-Fi with PWG fallback, and full Apple Light & Dark themes (`Auto` / `Light` / `Dark`).
 - **Direct Phone → Shrike-Fi Wi-Fi Mode (Zero Mac / Zero Cloud):**
   - Automatically discovers Shrike-Fi on home Wi-Fi (`_canonbridge._tcp` mDNS + `:9101/healthz`) and streams phone-rendered PWG-Raster + Canon IVEC XML straight to Shrike-Fi (`:9102`) with no PC, cloud VM, or USB cable on your phone.
@@ -26,10 +27,10 @@ No root, no paid app, and no PC needed: modern Android USB-C phones act as USB H
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK: [CanonG2770Print-v1.0.7.apk](releases/CanonG2770Print-v1.0.7.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK: [CanonG2770Print-v1.0.8.apk](releases/CanonG2770Print-v1.0.8.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.7.apk
+  adb install -r releases/CanonG2770Print-v1.0.8.apk
   ```
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
@@ -73,7 +74,7 @@ No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmw
 # Upgrade firmware only later (preserves home Wi-Fi already saved in ESP32 NVS):
 ./flash.sh --flash-only
 
-# Optional: also install CanonG2770Print-v1.0.7.apk onto a USB-connected phone via adb:
+# Optional: also install CanonG2770Print-v1.0.8.apk onto a USB-connected phone via adb:
 ./flash.sh --flash-only --install-apk
 ```
 
