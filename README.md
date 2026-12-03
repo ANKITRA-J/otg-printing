@@ -6,6 +6,19 @@ Turn a **USB-only printer** into a full standalone **wireless + mobile printer**
 > **Hardware Status — Tested on Canon PIXMA G2770 (`04a9:18f5`)**
 > Every path (Android USB-C OTG, Shrike-Fi standalone Wi-Fi streaming, Fast Photo compression, hardware Nozzle Check, Reverse-Odd Manual Duplex, and background Foreground Service printing) is hardware-verified on the **Canon PIXMA G2770** (`MFG:Canon;MDL:G2070 series`) using a **Vicharak Shrike-Fi (ESP32-S3)** board and a powered USB 2.0 hub. See [Extending to Other Printers & Adding Your Requirements](#6-extending-to-other-printers--contributing) below to request or add support for other USB-only printers.
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/shrike-wiring-setup.jpg" alt="Shrike-Fi ESP32-S3 wired to Canon PIXMA G2770 via powered USB hub" height="360" />
+      <br /><sub><b>Hardware Setup:</b> Shrike-Fi (solid blue LED) + powered USB hub + Canon G2770</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/app-connected-dark.jpg" alt="Android app connected to Canon G2770 over Shrike-Fi Wi-Fi" height="360" />
+      <br /><sub><b>Android App:</b> Connected to Canon G2770 over Shrike-Fi Wi-Fi (Dark Mode)</sub>
+    </td>
+  </tr>
+</table>
+
 ### Three Printing Modes in One Repo
 1. **Phone → Shrike-Fi (ESP32-S3) Over Home Wi-Fi (`firmware/`, `android/`):** Plug the ESP32-S3 into your USB-only printer once (with 5V VBUS via powered USB hub). Any Android phone on the same Wi-Fi discovers `canon-g2770.local` / `:9101` automatically, renders PDFs & photos on-device to `600 DPI` `PWG-Raster` + IVEC XML, and streams straight over TCP `:9102`.
 2. **Phone → Printer Direct Over USB-C OTG (`android/`):** Plug a Type-C Android phone straight into the printer with a USB-C to USB-B cable or OTG adapter — zero Wi-Fi or router required.
