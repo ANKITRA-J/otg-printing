@@ -2,13 +2,22 @@ import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Tuple
 
 
 def _parse_bool(val: str, default: bool = False) -> bool:
     if val is None:
         return default
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_csv(raw: str) -> Tuple[str, ...]:
+    items = []
+    for entry in (raw or "").split(","):
+        cleaned = entry.strip().rstrip("/")
+        if cleaned:
+            items.append(cleaned)
+    return tuple(items)
 
 
 def _parse_device_tokens(raw: str) -> Dict[str, str]:
@@ -44,6 +53,8 @@ class Settings:
     window_size: int
     rate_limit_uploads_per_min: int
     rate_limit_login_per_min: int
+    cors_allow_origins: Tuple[str, ...]
+    upload_dir_ttl_seconds: int
 
 
 def load_settings() -> Settings:
@@ -66,4 +77,6 @@ def load_settings() -> Settings:
         window_size=int(os.environ.get("BRIDGE_WINDOW_SIZE", "4")),
         rate_limit_uploads_per_min=int(os.environ.get("RATE_LIMIT_UPLOADS_PER_MIN", "20")),
         rate_limit_login_per_min=int(os.environ.get("RATE_LIMIT_LOGIN_PER_MIN", "15")),
+        cors_allow_origins=_parse_csv(os.environ.get("CORS_ALLOW_ORIGINS", "")),
+        upload_dir_ttl_seconds=max(60, int(os.environ.get("UPLOAD_DIR_TTL_SECONDS", "3600"))),
     )

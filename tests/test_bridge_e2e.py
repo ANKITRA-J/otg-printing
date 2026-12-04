@@ -44,6 +44,7 @@ def bridge_server(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_SECRET", "0123456789abcdef" * 4)
     monkeypatch.setenv("DEVICE_TOKENS", "device1:dev-secret-123")
     monkeypatch.setenv("API_BEARER_TOKEN", "api-bearer-xyz")
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://print-portal.example")
     monkeypatch.setenv("MAX_UPLOAD_BYTES", str(512 * 1024))
     monkeypatch.setenv("BRIDGE_CHUNK_SIZE", "16384")
     monkeypatch.setenv("BRIDGE_WINDOW_SIZE", "4")
@@ -583,6 +584,107 @@ def test_stale_device_heartbeat_timeout(bridge_server, monkeypatch):
                 assert st_after["printer"]["online"] is False
 
     asyncio.run(run_test())
+
+
+def test_upload_ticket_cors_and_nozzle_check(bridge_server):
+    import httpx
+
+    base = bridge_server["base_url"]
+    with httpx.Client(base_url=base) as anon:
+        # Offline nozzle check should fail fast cleanly when Bearer authenticated
+        headers = {"Authorization": "Bearer api-bearer-xyz"}
+        assert anon.post("/api/printer/nozzle-check", headers=headers).status_code == 503
+
+        # Mint short-lived upload ticket via Bearer auth
+        tk_resp = anon.post("/api/upload-ticket", headers=headers)
+        assert tk_resp.status_code == 200
+        ticket = tk_resp.json()["ticket"]
+
+        # Upload ticket is least-privilege: must NOT authorize status, reset, or minting new tickets
+        assert anon.get(f"/api/status?ticket={ticket}").status_code == 401
+        assert anon.post(f"/api/upload-ticket?ticket={ticket}").status_code == 401
+        assert anon.post(f"/api/printer/reset?ticket={ticket}").status_code == 401
+
+        # Scoped CORS check for allowed vs disallowed origins
+        pre_ok = anon.options(
+            "/api/print",
+            headers={
+                "Origin": "https://print-portal.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert pre_ok.headers.get("access-control-allow-origin") == "https://print-portal.example"
+
+        pre_bad = anon.options(
+            "/api/print",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert pre_bad.headers.get("access-control-allow-origin") is None
+
+    async def run_ws_nozzle_and_ticket_print():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps({"type": "hello", "device_id": "device1", "token": "dev-secret-123", "fw_version": "1.1.4"})
+            )
+            await ws.recv()
+            await ws.send(json.dumps({"type": "status", "printer_connected": True, "usb_vid_pid": "04a9:18f5"}))
+            await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(base_url=base) as client:
+                # Ticket-authorized print upload from browser origin
+                resp = await client.post(
+                    f"/api/print?ticket={ticket}",
+                    headers={"Origin": "https://print-portal.example"},
+                    files={"file": ("photo.jpg", _make_test_jpeg(), "image/jpeg")},
+                    data={"page_size": "A4", "media_type": "plain", "color_mode": "color", "copies": "1"},
+                )
+                assert resp.status_code == 200
+                assert resp.headers.get("access-control-allow-origin") == "https://print-portal.example"
+                pjob_id = resp.json()["job"]["job_id"]
+
+                seq = 0
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    if isinstance(msg, bytes):
+                        await ws.send(json.dumps({"type": "ack", "job_id": pjob_id, "seq": seq}))
+                        seq += 1
+                    else:
+                        ctrl = json.loads(msg)
+                        if ctrl["type"] == "job_end" and ctrl["job_id"] == pjob_id:
+                            await ws.send(json.dumps({"type": "job_done", "job_id": pjob_id, "total_bytes": 1}))
+                            break
+
+                # Canon IVEC maintenance nozzle check sequence
+                nc_resp = await client.post(
+                    "/api/printer/nozzle-check",
+                    headers={"Authorization": "Bearer api-bearer-xyz"},
+                )
+                assert nc_resp.status_code == 200
+                nc_id = nc_resp.json()["job"]["job_id"]
+                packets = []
+                seq = 0
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    if isinstance(msg, bytes):
+                        packets.append(msg.decode("utf-8"))
+                        await ws.send(json.dumps({"type": "ack", "job_id": nc_id, "seq": seq}))
+                        seq += 1
+                    else:
+                        ctrl = json.loads(msg)
+                        if ctrl["type"] == "job_end" and ctrl["job_id"] == nc_id:
+                            await ws.send(json.dumps({"type": "job_done", "job_id": nc_id, "total_bytes": 1}))
+                            break
+
+                combined = "\n".join(packets)
+                assert len(packets) == 4
+                assert 'servicetype="maintenance"' in combined
+                assert "<ivec:operation>TestPrint</ivec:operation>" in combined
+                assert "<ivec:type>nozzle_check</ivec:type>" in combined
+
+    asyncio.run(run_ws_nozzle_and_ticket_print())
 
 
 

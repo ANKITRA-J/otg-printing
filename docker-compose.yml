@@ -6,10 +6,15 @@ services:
     env_file:
       - .env
     ports:
-      - "8080:8080"
-      - "631:631"
+      - "${BRIDGE_BIND_IP:-0.0.0.0}:8080:8080"
+      - "${BRIDGE_BIND_IP:-0.0.0.0}:631:631"
     volumes:
       - cups_spool:/var/spool/cups
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Enable Caddy for automatic HTTPS when deploying on a public cloud VM with a domain:
   # docker compose --profile cloud up -d
@@ -29,6 +34,11 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   cups_spool:

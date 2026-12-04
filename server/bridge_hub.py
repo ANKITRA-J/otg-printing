@@ -17,6 +17,7 @@ from .protocol import (
     CUPS_BACKEND_FAILED,
     CUPS_BACKEND_OK,
     CUPS_BACKEND_RETRY,
+    ivec_maintenance_sequence,
     msg_control,
     msg_error,
     msg_hello_ack,
@@ -356,6 +357,44 @@ class BridgeHub:
             return False
         await sess.send_json(msg_control("soft_reset"))
         return True
+
+    def start_nozzle_check_task(self, device_id: str = "device1") -> PrintJobRecord:
+        """Validate printer connectivity and schedule Canon IVEC maintenance nozzle check."""
+        sess = self.sessions.get(device_id)
+        if not sess:
+            raise RuntimeError(f"Bridge {device_id} is offline")
+        if not sess.printer_connected:
+            raise RuntimeError("USB printer disconnected")
+
+        job_id = f"nozzle-{uuid.uuid4().hex[:8]}"
+        rec = PrintJobRecord(
+            job_id=job_id,
+            filename="Canon Nozzle Check",
+            paper_size="A4",
+            media_type="plain",
+            color_mode="color",
+            copies=1,
+            status="queued",
+            detail="Queuing Canon maintenance nozzle check",
+        )
+        self.register_job(rec)
+
+        async def _run() -> None:
+            async def maintenance_iter():
+                packets = ivec_maintenance_sequence()
+                for idx, pkt in enumerate(packets):
+                    yield pkt
+                    if idx < len(packets) - 1:
+                        await asyncio.sleep(0.08)
+
+            try:
+                await self.stream_raw_bytes(device_id, job_id, maintenance_iter())
+            except Exception as exc:
+                logger.exception("Nozzle check job %s failed: %s", job_id, exc)
+                self.update_job(job_id, status="error", detail=str(exc))
+
+        asyncio.create_task(_run())
+        return rec
 
     async def cancel_job(self, job_id: str, device_id: str = "device1") -> Optional[PrintJobRecord]:
         rec = self._jobs_by_id.get(job_id)

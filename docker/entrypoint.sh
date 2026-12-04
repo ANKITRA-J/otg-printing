@@ -17,7 +17,10 @@ fi
 
 cat >/etc/cups/cupsd.conf <<EOF
 LogLevel warn
-MaxLogSize 0
+MaxLogSize 1048576
+MaxJobs 25
+PreserveJobHistory Off
+PreserveJobFiles Off
 Port 631
 Listen /run/cups/cups.sock
 ServerAlias *

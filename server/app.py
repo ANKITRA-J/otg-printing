@@ -11,6 +11,7 @@ from typing import Deque, Dict, Optional
 import uuid
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -59,14 +60,12 @@ def _check_rate_limit(key: str, limit_per_min: int) -> None:
     q.append(now)
 
 
-def _sign_session(username: str, ttl_seconds: int = 86400 * 7) -> str:
-    exp = int(time.time()) + ttl_seconds
-    payload = f"{username}|{exp}".encode("utf-8")
+def _hmac_sign_payload(payload: bytes) -> str:
     sig = hmac.new(SETTINGS.session_secret.encode("utf-8"), payload, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(payload).decode("ascii") + "." + base64.urlsafe_b64encode(sig).decode("ascii")
 
 
-def _verify_session(token: str) -> Optional[str]:
+def _hmac_verify_payload(token: str) -> Optional[str]:
     if not token or "." not in token:
         return None
     p_b64, s_b64 = token.split(".", 1)
@@ -79,7 +78,29 @@ def _verify_session(token: str) -> Optional[str]:
     if not hmac.compare_digest(sig, expected_sig):
         return None
     try:
-        username, exp_str = payload.decode("utf-8").split("|", 1)
+        return payload.decode("utf-8")
+    except Exception:
+        return None
+
+
+def _sign_session(username: str, ttl_seconds: int = 86400 * 7) -> str:
+    exp = int(time.time()) + ttl_seconds
+    safe_user = username.replace("|", "_")[:64]
+    return _hmac_sign_payload(f"sess|{safe_user}|{exp}".encode("utf-8"))
+
+
+def _verify_session(token: str) -> Optional[str]:
+    text = _hmac_verify_payload(token)
+    if not text:
+        return None
+    parts = text.split("|")
+    try:
+        if len(parts) == 3 and parts[0] == "sess":
+            _, username, exp_str = parts
+        elif len(parts) == 2:
+            username, exp_str = parts
+        else:
+            return None
         if int(exp_str) < int(time.time()):
             return None
         return username
@@ -87,8 +108,30 @@ def _verify_session(token: str) -> Optional[str]:
         return None
 
 
-def require_auth(request: Request) -> str:
-    # 1. Optional Bearer API token for mobile apps / CLI clients
+def _sign_upload_ticket(subject: str, ttl_seconds: int = 120) -> str:
+    exp = int(time.time()) + ttl_seconds
+    safe_subject = subject.replace("|", "_")[:64] or "web"
+    return _hmac_sign_payload(f"upload|{safe_subject}|{exp}".encode("utf-8"))
+
+
+def _verify_upload_ticket(token: str) -> Optional[str]:
+    text = _hmac_verify_payload(token)
+    if not text:
+        return None
+    parts = text.split("|")
+    if len(parts) != 3 or parts[0] != "upload":
+        return None
+    _, subject, exp_str = parts
+    try:
+        if int(exp_str) < int(time.time()):
+            return None
+        return subject
+    except Exception:
+        return None
+
+
+def _resolve_standard_auth(request: Request) -> Optional[str]:
+    # 1. Optional Bearer API token for mobile apps / CLI clients / Netlify proxy
     auth_hdr = request.headers.get("authorization", "")
     if SETTINGS.api_bearer_token and auth_hdr.startswith("Bearer "):
         token = auth_hdr[7:].strip()
@@ -97,10 +140,40 @@ def require_auth(request: Request) -> str:
 
     # 2. Signed HttpOnly cookie for browser UI
     cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "")
-    user = _verify_session(cookie_val)
+    return _verify_session(cookie_val)
+
+
+def require_auth(request: Request) -> str:
+    user = _resolve_standard_auth(request)
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
+
+
+def require_print_auth(request: Request) -> str:
+    user = _resolve_standard_auth(request)
+    if user:
+        return user
+    ticket = request.query_params.get("ticket", "") or request.headers.get("x-upload-ticket", "")
+    ticket_user = _verify_upload_ticket(ticket)
+    if ticket_user:
+        return ticket_user
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
+def _cleanup_stale_uploads(max_age_seconds: int) -> int:
+    if not SETTINGS.upload_dir.exists():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for entry in SETTINGS.upload_dir.iterdir():
+        try:
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _validate_magic_bytes(filename: str, head: bytes) -> str:
@@ -125,6 +198,9 @@ class LoginRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     SETTINGS.upload_dir.mkdir(parents=True, exist_ok=True)
+    removed = _cleanup_stale_uploads(SETTINGS.upload_dir_ttl_seconds)
+    if removed:
+        logger.info("Cleaned %d stale temp upload(s)", removed)
     if SETTINGS.web_password == "changeme":
         logger.warning("WEB_PASSWORD is set to default 'changeme'; override it in production!")
     await HUB.start_unix_server()
@@ -135,6 +211,14 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Canon G2770 WiFi Print Bridge", lifespan=lifespan)
+if SETTINGS.cors_allow_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(SETTINGS.cors_allow_origins),
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Upload-Ticket"],
+        allow_credentials=False,
+    )
 
 
 @app.get("/healthz")
@@ -215,6 +299,26 @@ async def api_printer_reset(_user: str = Depends(require_auth)):
     return {"ok": True}
 
 
+@app.post("/api/printer/nozzle-check")
+async def api_nozzle_check(_user: str = Depends(require_auth)):
+    try:
+        rec = HUB.start_nozzle_check_task("device1")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"ok": True, "job": rec.to_dict()}
+
+
+@app.post("/api/upload-ticket")
+async def api_upload_ticket(user: str = Depends(require_auth)):
+    ttl = 120
+    return {
+        "ok": True,
+        "ticket": _sign_upload_ticket(user, ttl_seconds=ttl),
+        "expires_in": ttl,
+        "max_upload_bytes": SETTINGS.max_upload_bytes,
+    }
+
+
 @app.post("/api/print")
 async def api_print(
     request: Request,
@@ -227,7 +331,7 @@ async def api_print(
     page_ranges: str = Form(""),
     output_order: str = Form("normal"),
     fit_to_page: bool = Form(True),
-    _user: str = Depends(require_auth),
+    _user: str = Depends(require_print_auth),
 ):
     client_ip = request.client.host if request.client else "unknown"
     _check_rate_limit(f"upload:{client_ip}", SETTINGS.rate_limit_uploads_per_min)
@@ -258,8 +362,10 @@ async def api_print(
     orig_name = Path(file.filename or "upload").name
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     temp_path: Optional[Path] = None
+    background_owns_temp = False
 
     try:
+        _cleanup_stale_uploads(SETTINGS.upload_dir_ttl_seconds)
         head = await file.read(16)
         if not head:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
@@ -323,6 +429,7 @@ async def api_print(
                         pass
 
             asyncio.create_task(_run_direct_raw(temp_path))
+            background_owns_temp = True
         else:
             if ext in (".jpg", ".png"):
                 await asyncio.to_thread(optimize_image_for_print, temp_path, page_size)
@@ -351,7 +458,7 @@ async def api_print(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         await file.close()
-        if SETTINGS.print_mode != "direct_raw" and temp_path and temp_path.exists():
+        if not background_owns_temp and temp_path and temp_path.exists():
             try:
                 temp_path.unlink()
             except OSError:

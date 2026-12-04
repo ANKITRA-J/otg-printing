@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Shrike-Print Cloud</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot" id="topDot"></span>
+          <div>
+            <h1>Canon G2770</h1>
+            <p class="subtitle">Shrike-Print Cloud Relay</p>
+          </div>
+        </div>
+        <div class="topbar-actions hidden" id="topActions">
+          <button type="button" class="btn-ghost btn-sm" id="refreshBtn">Refresh</button>
+          <button type="button" class="btn-ghost btn-sm" id="logoutBtn">Lock</button>
+        </div>
+      </header>
+
+      <!-- Password-Only Lock Card -->
+      <section class="card auth-card" id="authSection">
+        <div id="authNotice" class="banner hidden"></div>
+        <h2>Unlock Printer</h2>
+        <p class="muted">Enter your personal access password to continue.</p>
+        <form id="loginForm" class="stack">
+          <div>
+            <label for="loginPassword">Access Password</label>
+            <input
+              id="loginPassword"
+              type="password"
+              autocomplete="current-password"
+              required
+              placeholder="Enter password"
+              autofocus
+            />
+          </div>
+          <button type="submit" class="btn-primary" id="loginBtn">Unlock</button>
+        </form>
+      </section>
+
+      <!-- Authenticated Portal -->
+      <div id="appSection" class="hidden">
+        <!-- Printer Telemetry Card -->
+        <section class="card status-card">
+          <div class="row-between">
+            <div class="status-pills">
+              <span class="pill"><span class="dot" id="bridgeDot"></span><span id="bridgeText">Checking Relay...</span></span>
+              <span class="pill"><span class="dot" id="printerDot"></span><span id="printerText">Printer Unknown</span></span>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn-outline btn-sm" id="nozzleCheckBtn">Nozzle Check</button>
+              <button type="button" class="btn-outline btn-sm" id="softResetBtn">Soft Reset</button>
+            </div>
+          </div>
+          <p class="muted micro" id="usbDetailText"></p>
+          <p class="feedback" id="maintenanceMsg"></p>
+        </section>
+
+        <!-- Print Form Card -->
+        <section class="card">
+          <form id="printForm">
+            <label class="dropzone" id="dropzone">
+              <input id="fileInput" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" multiple />
+              <div class="dz-icon">+</div>
+              <div class="dz-title"><strong>Select PDF or Photos</strong></div>
+              <div class="muted micro">Drop a PDF up to 25 MB, or pick multiple JPG/PNG photos to merge cleanly</div>
+            </label>
+
+            <div id="filePreview" class="preview-box hidden"></div>
+
+            <div class="section-heading">Print Settings</div>
+            <div class="setting-row">
+              <span>Color</span>
+              <div class="seg" id="colorSeg">
+                <button type="button" class="active" data-color="color">Color</button>
+                <button type="button" data-color="bw">B&amp;W</button>
+              </div>
+              <input type="hidden" id="colorMode" value="color" />
+            </div>
+
+            <div class="setting-row">
+              <span>Copies</span>
+              <div class="stepper">
+                <button type="button" id="copiesMinus" aria-label="Decrease copies">-</button>
+                <span id="copiesDisplay">1</span>
+                <button type="button" id="copiesPlus" aria-label="Increase copies">+</button>
+              </div>
+              <input type="hidden" id="copiesInput" value="1" />
+            </div>
+
+            <div class="grid2">
+              <div>
+                <label for="paperSize">Paper Size</label>
+                <select id="paperSize">
+                  <option value="A4">A4 (210 x 297 mm)</option>
+                  <option value="A4.bl">A4 Borderless</option>
+                  <option value="4x6">4x6 Photo (102 x 152 mm)</option>
+                  <option value="4x6.bl">4x6 Photo Borderless</option>
+                  <option value="5x7in">5x7 Photo</option>
+                  <option value="5x7in.bl">5x7 Photo Borderless</option>
+                  <option value="Letter">Letter (8.5 x 11 in)</option>
+                  <option value="A5">A5</option>
+                  <option value="legal">Legal</option>
+                </select>
+              </div>
+              <div>
+                <label for="mediaType">Media Type</label>
+                <select id="mediaType">
+                  <option value="plain">Plain Paper</option>
+                  <option value="glossygold">Photo Paper Plus Glossy II</option>
+                  <option value="photopaper">Photo Paper Glossy</option>
+                  <option value="proplatinum">Photo Paper Pro Platinum</option>
+                  <option value="proluster">Photo Paper Pro Luster</option>
+                  <option value="matte">Matte Photo Paper</option>
+                  <option value="envelope">Envelope</option>
+                  <option value="ijpostcard">Hagaki / Postcard</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="toggle-row">
+              <span>Fit to Page</span>
+              <input type="checkbox" id="fitToPage" checked />
+            </label>
+
+            <div class="section-heading">Sides &amp; Duplex</div>
+            <div class="seg" id="duplexModeSeg">
+              <button type="button" class="active" data-mode="single">Single-Sided</button>
+              <button type="button" data-mode="duplex">Manual Duplex</button>
+              <button type="button" data-mode="custom">Custom Pages</button>
+            </div>
+
+            <!-- Canon Manual Duplex Card -->
+            <div id="duplexWizardCard" class="wizard-card hidden">
+              <div class="wizard-step">
+                <strong>Pass 1 — Print Odd Pages (1 -&gt; 3 -&gt; 5)</strong>
+                <p class="muted micro">Prints front sides first to last so Page 1 is at the bottom and moves to the front when flipped.</p>
+                <button type="button" class="btn-secondary" id="printOddBtn">Print Odd Pages (1 -&gt; 3 -&gt; 5)</button>
+              </div>
+              <div class="wizard-divider">Flip Instructions (Long-Edge Book)</div>
+              <p class="muted micro">Take the stack from the output tray, flip it <strong>left-to-right like turning a book page</strong> (do not spin top-to-bottom), and drop it into the rear tray with <strong>blank backs facing you</strong> and Page 1 now in front.</p>
+              <div class="wizard-step">
+                <strong>Pass 2 — Print Even Pages (2 -&gt; 4 -&gt; 6)</strong>
+                <p class="muted micro">Prints backs starting on Page 1. When done, flip the finished pile left-to-right once to read 1..N in order.</p>
+                <button type="button" class="btn-outline" id="printEvenBtn">Print Even Pages (2 -&gt; 4 -&gt; 6)</button>
+              </div>
+            </div>
+
+            <!-- Custom Page Filter -->
+            <div id="customPagesCard" class="grid3 hidden">
+              <div>
+                <label for="pageRanges">Page Ranges</label>
+                <input id="pageRanges" placeholder="e.g. 1-5, 8" maxlength="64" />
+              </div>
+              <div>
+                <label for="pageSet">Page Set</label>
+                <select id="pageSet">
+                  <option value="all">All Pages</option>
+                  <option value="odd">Odd Only</option>
+                  <option value="even">Even Only</option>
+                </select>
+              </div>
+              <div>
+                <label for="outputOrder">Page Order</label>
+                <select id="outputOrder">
+                  <option value="normal">First to Last</option>
+                  <option value="reverse">Reverse</option>
+                </select>
+              </div>
+            </div>
+
+            <button type="submit" class="btn-primary submit-print" id="printBtn">Print Document</button>
+            <p class="feedback" id="printMsg"></p>
+          </form>
+        </section>
+
+        <!-- Print Jobs Card -->
+        <section class="card">
+          <div class="row-between">
+            <h2 class="card-h2">Recent Jobs</h2>
+            <span class="muted micro" id="relayModeLabel"></span>
+          </div>
+          <div id="jobsList" class="jobs-list">
+            <div class="muted micro">Loading queue...</div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

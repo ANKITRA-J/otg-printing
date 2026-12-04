@@ -1,6 +1,7 @@
+from datetime import datetime
 import re
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # Standard CUPS backend exit codes (from CUPS <cups/backend.h>)
 CUPS_BACKEND_OK = 0
@@ -94,3 +95,47 @@ def parse_ivec_status(raw_bytes: bytes) -> Dict[str, Any]:
         result["support_code"] = support_val
 
     return result
+
+
+def ivec_maintenance_sequence(now: Optional[datetime] = None, job_id: str = "00000002") -> List[bytes]:
+    """Return the official Canon IVEC XML maintenance packets for hardware nozzle_check."""
+    ts = (now or datetime.now()).strftime("%Y%m%d%H%M%S")
+    start_xml = (
+        '<?xml version="1.0" encoding="utf-8" ?>'
+        '<cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" '
+        'xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/">'
+        "<ivec:contents><ivec:operation>StartJob</ivec:operation>"
+        '<ivec:param_set servicetype="maintenance">'
+        f"<ivec:jobID>{job_id}</ivec:jobID>"
+        "<ivec:bidi>0</ivec:bidi>"
+        "<vcn:host_environment>linux</vcn:host_environment>"
+        "</ivec:param_set></ivec:contents></cmd>"
+    )
+    cfg_xml = (
+        '<?xml version="1.0" encoding="utf-8" ?>'
+        '<cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" '
+        'xmlns:vcn="http://www.canon.com/ns/cmd/2008/07/canon/">'
+        "<ivec:contents><ivec:operation>SetJobConfiguration</ivec:operation>"
+        '<ivec:param_set servicetype="maintenance">'
+        f"<ivec:jobID>{job_id}</ivec:jobID>"
+        f"<ivec:datetime>{ts}</ivec:datetime>"
+        "</ivec:param_set></ivec:contents></cmd>"
+    )
+    test_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/">'
+        "<ivec:contents><ivec:operation>TestPrint</ivec:operation>"
+        '<ivec:param_set servicetype="maintenance">'
+        "<ivec:type>nozzle_check</ivec:type>"
+        f"<ivec:jobID>{job_id}</ivec:jobID>"
+        "</ivec:param_set></ivec:contents></cmd>"
+    )
+    end_xml = (
+        '<?xml version="1.0" encoding="utf-8" ?>'
+        '<cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/">'
+        "<ivec:contents><ivec:operation>EndJob</ivec:operation>"
+        '<ivec:param_set servicetype="maintenance">'
+        f"<ivec:jobID>{job_id}</ivec:jobID>"
+        "</ivec:param_set></ivec:contents></cmd>"
+    )
+    return [p.encode("utf-8") for p in (start_xml, cfg_xml, test_xml, end_xml)]
