@@ -5,14 +5,22 @@ mkdir -p /run/canon-bridge /tmp/canon-bridge-uploads /run/dbus
 chmod 0777 /run/canon-bridge
 
 # Configure CUPS for network IPP & AirPrint sharing (with optional Basic auth for cloud)
-CUPS_AUTH_BLOCK=""
+# Local container `lp` commands over /run/cups/cups.sock stay allowed via `Satisfy any`.
+CUPS_AUTH_BLOCK="Order allow,deny
+  Allow all"
 if [ "${CUPS_IPP_AUTH:-false}" = "true" ] && [ -n "${WEB_USERNAME:-}" ] && [ -n "${WEB_PASSWORD:-}" ]; then
   if ! id -u "${WEB_USERNAME}" >/dev/null 2>&1; then
     useradd -M -s /usr/sbin/nologin "${WEB_USERNAME}"
   fi
   echo "${WEB_USERNAME}:${WEB_PASSWORD}" | chpasswd
-  CUPS_AUTH_BLOCK="AuthType Basic
-  Require user ${WEB_USERNAME}"
+  CUPS_AUTH_BLOCK="Order deny,allow
+  Deny from all
+  Allow from 127.0.0.1
+  Allow from ::1
+  Allow from localhost
+  AuthType Basic
+  Require user ${WEB_USERNAME}
+  Satisfy any"
 fi
 
 cat >/etc/cups/cupsd.conf <<EOF
@@ -36,14 +44,10 @@ WebInterface Yes
 </Location>
 
 <Location /printers>
-  Order allow,deny
-  Allow all
   ${CUPS_AUTH_BLOCK}
 </Location>
 
 <Location /ipp>
-  Order allow,deny
-  Allow all
   ${CUPS_AUTH_BLOCK}
 </Location>
 
@@ -84,6 +88,11 @@ if [ -f "${PPD_PATH}" ]; then
   echo "Configured shared CUPS printer ${PRINTER_NAME} -> ${DEVICE_URI}"
 else
   echo "WARNING: PPD not found at ${PPD_PATH}" >&2
+fi
+
+# Warm headless LibreOffice profile once so first DOCX/DOC conversion is fast
+if command -v soffice >/dev/null 2>&1; then
+  HOME=/tmp timeout 25s soffice --headless --norestore --nolockcheck --nodefault --nofirststartwizard -env:UserInstallation=file:///tmp/lo_canon_profile --version >/dev/null 2>&1 || true
 fi
 
 exec uvicorn server.app:app --host "${BRIDGE_HOST:-0.0.0.0}" --port "${BRIDGE_PORT:-8080}"

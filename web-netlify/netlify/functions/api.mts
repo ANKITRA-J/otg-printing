@@ -177,7 +177,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
 
   try {
     if (req.method === "GET" && pathname === "/api/status") {
-      return await forwardJsonRelay(relay, "/api/status", "GET")
+      return await forwardJsonRelay(relay, `/api/status${url.search}`, "GET")
     }
 
     if (req.method === "POST" && pathname === "/api/printer/reset") {

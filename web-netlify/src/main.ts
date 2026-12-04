@@ -30,6 +30,7 @@ interface RelayStatusPayload {
     usb_vid_pid?: string
     device_id_str?: string
     usb_debug?: string
+    busy?: boolean
     printer_state?: { state?: string; detail?: string; support_code?: string }
   }
   jobs: PrintJob[]
@@ -126,7 +127,7 @@ function renderStatus(data: RelayStatusPayload): void {
     printerDot.className = "dot warn"
     topDot.className = "dot warn"
     printerText.textContent = `Attention: ${pDetail || pState}${code}`
-  } else if (pState === "processing" || pState === "printing") {
+  } else if (p.busy) {
     printerDot.className = "dot warn"
     topDot.className = "dot warn"
     printerText.textContent = "Printing..."
@@ -208,9 +209,9 @@ function renderJobs(jobs: PrintJob[]): void {
   }
 }
 
-async function refreshStatus(): Promise<boolean> {
+async function refreshStatus(probeDevice = false): Promise<boolean> {
   try {
-    const res = await apiFetch("/api/status")
+    const res = await apiFetch(probeDevice ? "/api/status?probe=1" : "/api/status")
     if (res.status === 401) {
       setUnlocked(false)
       return false
@@ -824,7 +825,20 @@ function wireControls(): void {
     void submitPrint()
   })
 
-  $("refreshBtn").addEventListener("click", () => void refreshStatus())
+  $("refreshBtn").addEventListener("click", async () => {
+    const btn = $("refreshBtn") as HTMLButtonElement
+    const msg = $("maintenanceMsg")
+    btn.disabled = true
+    btn.textContent = "Refreshing..."
+    try {
+      const ok = await refreshStatus(true)
+      msg.className = ok ? "feedback ok" : "feedback err"
+      msg.textContent = ok ? "Printer status refreshed" : "Could not reach relay"
+    } finally {
+      btn.disabled = false
+      btn.textContent = "Refresh"
+    }
+  })
   $("softResetBtn").addEventListener("click", () =>
     void triggerMaintenance("/api/printer/reset", "Soft Reset"),
   )

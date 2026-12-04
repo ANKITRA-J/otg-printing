@@ -273,7 +273,10 @@ async def api_logout(response: Response):
 
 
 @app.get("/api/status")
-async def api_status(user: str = Depends(require_auth)):
+async def api_status(probe: bool = False, user: str = Depends(require_auth)):
+    if probe:
+        if await HUB.request_status("device1"):
+            await asyncio.sleep(0.2)
     return {
         "username": user,
         "print_mode": SETTINGS.print_mode,
@@ -375,7 +378,6 @@ async def api_print(
     orig_name = Path(file.filename or "upload").name
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     temp_path: Optional[Path] = None
-    converted_path: Optional[Path] = None
     background_owns_temp = False
 
     try:
@@ -445,29 +447,47 @@ async def api_print(
             asyncio.create_task(_run_direct_raw(temp_path))
             background_owns_temp = True
         else:
-            print_path = temp_path
-            if ext in (".jpg", ".png"):
-                await asyncio.to_thread(optimize_image_for_print, temp_path, page_size)
-            elif ext in OFFICE_TO_PDF_EXTENSIONS:
-                HUB.update_job(job_id, detail="Converting document to PDF")
-                converted_path = await asyncio.to_thread(convert_office_doc_to_pdf, temp_path, SETTINGS.upload_dir)
-                print_path = converted_path
-            cups_job_id = await asyncio.to_thread(
-                submit_cups_job,
-                SETTINGS.cups_printer_name,
-                print_path,
-                orig_name,
-                job_id,
-                page_size,
-                media_type,
-                color_mode,
-                copies,
-                page_set,
-                page_ranges,
-                output_order,
-                fit_to_page,
-            )
-            HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
+            async def _run_cups_pipeline(src_path: Path) -> None:
+                conv_pdf: Optional[Path] = None
+                try:
+                    print_path = src_path
+                    if ext in (".jpg", ".png"):
+                        HUB.update_job(job_id, detail="Optimizing image for 600 DPI")
+                        await asyncio.to_thread(optimize_image_for_print, src_path, page_size)
+                    elif ext in OFFICE_TO_PDF_EXTENSIONS:
+                        HUB.update_job(job_id, detail="Converting document to PDF")
+                        conv_pdf = await asyncio.to_thread(convert_office_doc_to_pdf, src_path, SETTINGS.upload_dir)
+                        print_path = conv_pdf
+                    HUB.update_job(job_id, detail="Spooling to CUPS")
+                    cups_job_id = await asyncio.to_thread(
+                        submit_cups_job,
+                        SETTINGS.cups_printer_name,
+                        print_path,
+                        orig_name,
+                        job_id,
+                        page_size,
+                        media_type,
+                        color_mode,
+                        copies,
+                        page_set,
+                        page_ranges,
+                        output_order,
+                        fit_to_page,
+                    )
+                    HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
+                except Exception as exc:
+                    logger.exception("CUPS job %s failed: %s", job_id, exc)
+                    HUB.update_job(job_id, status="error", detail=str(exc))
+                finally:
+                    for leftover in (src_path, conv_pdf):
+                        if leftover and leftover.exists():
+                            try:
+                                leftover.unlink()
+                            except OSError:
+                                pass
+
+            asyncio.create_task(_run_cups_pipeline(temp_path))
+            background_owns_temp = True
 
         return JSONResponse({"ok": True, "job": rec.to_dict()})
     except HTTPException:
@@ -477,12 +497,11 @@ async def api_print(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         await file.close()
-        for leftover in ((temp_path,) if not background_owns_temp else ()) + (converted_path,):
-            if leftover and leftover.exists():
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
+        if not background_owns_temp and temp_path and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
 
 
 @app.websocket("/ws/device")

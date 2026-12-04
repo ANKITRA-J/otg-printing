@@ -351,11 +351,23 @@ class BridgeHub:
             elif state == "idle":
                 session.idle_event.set()
 
+    async def request_status(self, device_id: str = "device1") -> bool:
+        sess = self.sessions.get(device_id)
+        if not sess:
+            return False
+        await sess.send_json(msg_control("status"))
+        return True
+
     async def send_soft_reset(self, device_id: str = "device1") -> bool:
         sess = self.sessions.get(device_id)
         if not sess:
             return False
         await sess.send_json(msg_control("soft_reset"))
+        sess.port_error = False
+        sess.idle_event.set()
+        if sess.printer_connected and not sess.paper_empty:
+            sess.printer_state = {"state": "ready", "detail": "", "support_code": ""}
+        await sess.send_json(msg_control("status"))
         return True
 
     def start_nozzle_check_task(self, device_id: str = "device1") -> PrintJobRecord:
@@ -492,6 +504,13 @@ class BridgeHub:
                     await self._wait_with_keepalive(sess, sess.idle_event, stream, max_wait_s=180.0)
 
                 cups_state = "+media-empty-error" if sess.paper_empty else "-media-empty-error"
+                if sess.printer_state.get("state") in ("processing", "printing", "busy") and not sess.paper_empty:
+                    sess.printer_state = {"state": "idle", "detail": "", "support_code": ""}
+                sess.idle_event.set()
+                try:
+                    await sess.send_json(msg_control("status"))
+                except Exception:
+                    pass
                 self.update_job(job_id, status="done", detail="Printed", bytes_sent=stream.bytes_sent)
                 return {
                     "ok": True,

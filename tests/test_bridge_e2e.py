@@ -684,6 +684,17 @@ def test_upload_ticket_cors_and_nozzle_check(bridge_server):
                 assert "<ivec:operation>TestPrint</ivec:operation>" in combined
                 assert "<ivec:type>nozzle_check</ivec:type>" in combined
 
+                # Verify live probe status request sends control status message
+                st_probe = await client.get("/api/status?probe=1", headers={"Authorization": "Bearer api-bearer-xyz"})
+                assert st_probe.status_code == 200
+                saw_status_ctrl = False
+                for _ in range(4):
+                    m = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    if isinstance(m, str) and json.loads(m).get("action") == "status":
+                        saw_status_ctrl = True
+                        break
+                assert saw_status_ctrl is True
+
     asyncio.run(run_ws_nozzle_and_ticket_print())
 
 
