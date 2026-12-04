@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@netlify/functions": "^5.2.0",
-    "pdf-lib": "^1.17.1"
+    "jszip": "^3.10.2",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

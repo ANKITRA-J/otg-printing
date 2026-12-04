@@ -521,10 +521,10 @@ class DirectPrintService : Service() {
             var resetPageSet = false
             if (res.isSuccess && isPdf && options.pageSet == PageSet.ODD) {
                 val oddPages = runCatching {
-                    PageSelector.selectZeroBasedPages(pageCount, options.pageRanges, PageSet.ODD, PageOrder.REVERSE)
+                    PageSelector.selectZeroBasedPages(pageCount, options.pageRanges, PageSet.ODD, options.pageOrder)
                 }.getOrDefault(emptyList())
                 val evenPages = runCatching {
-                    PageSelector.selectZeroBasedPages(pageCount, options.pageRanges, PageSet.EVEN, PageOrder.NORMAL)
+                    PageSelector.selectZeroBasedPages(pageCount, options.pageRanges, PageSet.EVEN, options.pageOrder)
                 }.getOrDefault(emptyList())
                 if (evenPages.isNotEmpty()) {
                     oddWarning = oddPages.size > evenPages.size

@@ -66,13 +66,30 @@
         <section class="card">
           <form id="printForm">
             <label class="dropzone" id="dropzone">
-              <input id="fileInput" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" multiple />
+              <input
+                id="fileInput"
+                type="file"
+                accept=".pdf,.doc,.docx,.odt,.rtf,.txt,.md,.csv,.jpg,.jpeg,.png,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text,application/rtf,text/rtf,text/plain,text/markdown,text/csv,image/jpeg,image/png"
+                multiple
+              />
               <div class="dz-icon">+</div>
-              <div class="dz-title"><strong>Select PDF or Photos</strong></div>
-              <div class="muted micro">Drop a PDF up to 25 MB, or pick multiple JPG/PNG photos to merge cleanly</div>
+              <div class="dz-title"><strong>Select PDF, Docs, or Photos</strong></div>
+              <div class="muted micro">PDF, Word (.docx/.doc), ODT/RTF/TXT up to 25 MB, or pick multiple JPG/PNG photos</div>
             </label>
 
             <div id="filePreview" class="preview-box hidden"></div>
+
+            <div id="viewerCard" class="viewer-card hidden">
+              <div class="viewer-bar">
+                <span class="muted micro" id="viewerTitle">Preview</span>
+                <div class="viewer-nav hidden" id="viewerNav">
+                  <button type="button" class="btn-ghost btn-sm" id="prevPageBtn" aria-label="Previous page">&lsaquo;</button>
+                  <span class="micro" id="pageCounter">1 / 1</span>
+                  <button type="button" class="btn-ghost btn-sm" id="nextPageBtn" aria-label="Next page">&rsaquo;</button>
+                </div>
+              </div>
+              <div class="viewer-stage" id="viewerStage"></div>
+            </div>
 
             <div class="section-heading">Print Settings</div>
             <div class="setting-row">
@@ -114,12 +131,10 @@
                 <select id="mediaType">
                   <option value="plain">Plain Paper</option>
                   <option value="glossygold">Photo Paper Plus Glossy II</option>
-                  <option value="photopaper">Photo Paper Glossy</option>
-                  <option value="proplatinum">Photo Paper Pro Platinum</option>
-                  <option value="proluster">Photo Paper Pro Luster</option>
+                  <option value="glossypaper">Glossy Photo Paper</option>
                   <option value="matte">Matte Photo Paper</option>
-                  <option value="envelope">Envelope</option>
-                  <option value="ijpostcard">Hagaki / Postcard</option>
+                  <option value="photopaper">Photo Paper</option>
+                  <option value="highres">High Resolution Paper</option>
                 </select>
               </div>
             </div>

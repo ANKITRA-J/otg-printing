@@ -23,7 +23,9 @@ from .cups_client import (
     ALLOWED_OUTPUT_ORDERS,
     ALLOWED_PAGE_SETS,
     ALLOWED_PAGE_SIZES,
+    OFFICE_TO_PDF_EXTENSIONS,
     cancel_cups_job,
+    convert_office_doc_to_pdf,
     optimize_image_for_print,
     submit_cups_job,
     validate_print_options,
@@ -184,9 +186,20 @@ def _validate_magic_bytes(filename: str, head: bytes) -> str:
         return ".png"
     if head.startswith(b"%PDF-") and ext == ".pdf":
         return ".pdf"
+    if ext in (".docx", ".odt") and head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return ext
+    if ext == ".doc" and (
+        head.startswith((b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"PK\x03\x04", b"PK\x05\x06"))
+        or head.lstrip().startswith((b"{\\rtf", b"<", b"%PDF-"))
+    ):
+        return ".doc"
+    if ext == ".rtf" and head.lstrip().startswith(b"{\\rtf"):
+        return ".rtf"
+    if ext in (".txt", ".md", ".csv") and b"\x00" not in head:
+        return ext
     raise HTTPException(
         status_code=400,
-        detail="Unsupported file type. Upload a valid JPG, PNG, or PDF file.",
+        detail="Unsupported file type. Upload a PDF, Word/Text doc (.docx, .doc, .odt, .rtf, .txt), or JPG/PNG photo.",
     )
 
 
@@ -362,6 +375,7 @@ async def api_print(
     orig_name = Path(file.filename or "upload").name
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     temp_path: Optional[Path] = None
+    converted_path: Optional[Path] = None
     background_owns_temp = False
 
     try:
@@ -431,12 +445,17 @@ async def api_print(
             asyncio.create_task(_run_direct_raw(temp_path))
             background_owns_temp = True
         else:
+            print_path = temp_path
             if ext in (".jpg", ".png"):
                 await asyncio.to_thread(optimize_image_for_print, temp_path, page_size)
+            elif ext in OFFICE_TO_PDF_EXTENSIONS:
+                HUB.update_job(job_id, detail="Converting document to PDF")
+                converted_path = await asyncio.to_thread(convert_office_doc_to_pdf, temp_path, SETTINGS.upload_dir)
+                print_path = converted_path
             cups_job_id = await asyncio.to_thread(
                 submit_cups_job,
                 SETTINGS.cups_printer_name,
-                temp_path,
+                print_path,
                 orig_name,
                 job_id,
                 page_size,
@@ -458,11 +477,12 @@ async def api_print(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         await file.close()
-        if not background_owns_temp and temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
+        for leftover in ((temp_path,) if not background_owns_temp else ()) + (converted_path,):
+            if leftover and leftover.exists():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
 
 
 @app.websocket("/ws/device")

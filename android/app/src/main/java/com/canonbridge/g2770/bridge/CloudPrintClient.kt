@@ -74,7 +74,16 @@ object CloudPrintClient {
             } ?: throw IllegalStateException("Cannot read selected file")
 
             val mimeType = context.contentResolver.getType(fileUri)
-                ?: if (fileName.endsWith(".pdf", true)) "application/pdf" else "image/jpeg"
+                ?: when (fileName.substringAfterLast('.', "").lowercase()) {
+                    "pdf" -> "application/pdf"
+                    "png" -> "image/png"
+                    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    "doc" -> "application/msword"
+                    "odt" -> "application/vnd.oasis.opendocument.text"
+                    "rtf" -> "application/rtf"
+                    "txt", "md", "csv" -> "text/plain"
+                    else -> "image/jpeg"
+                }
 
             val pageSetStr = when (options.pageSet) {
                 com.canonbridge.g2770.model.PageSet.ALL -> "all"

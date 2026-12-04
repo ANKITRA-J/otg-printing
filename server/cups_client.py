@@ -1,9 +1,13 @@
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Dict, Tuple
 
 from PIL import Image, ImageOps
+
+OFFICE_TO_PDF_EXTENSIONS = {".docx", ".doc", ".odt", ".rtf", ".txt", ".md", ".csv"}
 
 ALLOWED_PAGE_SIZES = {
     "A4",
@@ -200,3 +204,35 @@ def cancel_cups_job(cups_job_id: str) -> bool:
         return False
     proc = subprocess.run(["cancel", cups_job_id], capture_output=True, text=True, check=False, timeout=10)
     return proc.returncode == 0
+
+
+def convert_office_doc_to_pdf(input_path: Path, out_dir: Path) -> Path:
+    """Convert Word/ODT/RTF/TXT documents to PDF cleanly using headless LibreOffice."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        raise RuntimeError("LibreOffice headless converter (soffice) is not installed on this server")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir = "/tmp/lo_canon_profile"
+    cmd = [
+        soffice,
+        "--headless",
+        "--norestore",
+        "--nolockcheck",
+        "--nodefault",
+        "--nofirststartwizard",
+        f"-env:UserInstallation=file://{profile_dir}",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        str(out_dir),
+        str(input_path),
+    ]
+    env = os.environ.copy()
+    env.setdefault("HOME", "/tmp")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60, env=env)
+    pdf_path = out_dir / f"{input_path.stem}.pdf"
+    if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"Document conversion to PDF failed: {detail}")
+    return pdf_path

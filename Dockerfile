@@ -28,6 +28,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY docker/build-cnijfilter2.sh /tmp/build-cnijfilter2.sh
 RUN chmod +x /tmp/build-cnijfilter2.sh && /tmp/build-cnijfilter2.sh && rm /tmp/build-cnijfilter2.sh
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui \
+    fonts-dejavu-core \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY server/requirements.txt /app/server/requirements.txt
 RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /app/server/requirements.txt

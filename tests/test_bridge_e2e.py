@@ -687,4 +687,50 @@ def test_upload_ticket_cors_and_nozzle_check(bridge_server):
     asyncio.run(run_ws_nozzle_and_ticket_print())
 
 
+def test_office_document_validation_and_conversion(bridge_server, tmp_path, monkeypatch):
+    import httpx
+    import server.app as app_mod
+    import server.cups_client as cups_mod
+
+    # Direct validation check for Word/ODT/RTF/TXT magic signatures
+    assert app_mod._validate_magic_bytes("notes.docx", b"PK\x03\x04dummy") == ".docx"
+    assert app_mod._validate_magic_bytes("legacy.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") == ".doc"
+    assert app_mod._validate_magic_bytes("draft.odt", b"PK\x03\x04dummy") == ".odt"
+    assert app_mod._validate_magic_bytes("memo.rtf", b"{\\rtf1\\ansi hello}") == ".rtf"
+    assert app_mod._validate_magic_bytes("readme.txt", b"Hello Canon G2770") == ".txt"
+
+    base = bridge_server["base_url"]
+    headers = {"Authorization": "Bearer api-bearer-xyz"}
+    with httpx.Client(base_url=base, headers=headers) as client:
+        # Binary EXE disguised as .docx must still be rejected
+        bad = client.post(
+            "/api/print",
+            files={"file": ("evil.docx", b"MZ\x90\x00notzip", "application/octet-stream")},
+        )
+        assert bad.status_code == 400
+
+        # Valid .txt rejected only if binary NUL present
+        bad_txt = client.post(
+            "/api/print",
+            files={"file": ("bin.txt", b"\x00\x01\x02", "text/plain")},
+        )
+        assert bad_txt.status_code == 400
+
+    # Verify convert_office_doc_to_pdf invokes soffice cleanly and validates output PDF
+    src_docx = tmp_path / "sample.docx"
+    src_docx.write_bytes(b"PK\x03\x04fake")
+
+    def fake_run(cmd, **_kwargs):
+        out_idx = cmd.index("--outdir") + 1
+        out_dir = Path(cmd[out_idx])
+        (out_dir / "sample.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cups_mod.shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None)
+    monkeypatch.setattr(cups_mod.subprocess, "run", fake_run)
+    converted = cups_mod.convert_office_doc_to_pdf(src_docx, tmp_path / "out")
+    assert converted.name == "sample.pdf"
+    assert converted.read_bytes().startswith(b"%PDF-")
+
+
 

@@ -15,6 +15,7 @@ android/.idea/
 *.keystore
 releases/*.apk
 !releases/CanonG2770Print-v1.0.12.apk
+!releases/CanonG2770Print-v1.0.13.apk
 web-netlify/node_modules/
 web-netlify/dist/
 web-netlify/.netlify/

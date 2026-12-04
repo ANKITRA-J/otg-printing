@@ -487,9 +487,9 @@ fun CanonBridgeAppScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    "1. Remove the stack from the output tray (Page 1 is on top).\n" +
-                                        "2. Flip it over (blank side facing you, Page 1 sheet in front) into the rear tray.\n" +
-                                        "3. Tap Print for Even pages (2 → 4 → ...).",
+                                    "1. Take the printed stack from the output tray (Page 1 is on the bottom).\n" +
+                                        "2. Flip it left-to-right like turning a book page (do not spin top-to-bottom), blank backs facing you and Page 1 now in front.\n" +
+                                        "3. Tap Print for Even pages (2 → 4 → ...), then flip the finished stack once left-to-right to read 1..N in order.",
                                     color = palette.textPrimary,
                                     fontSize = 15.sp,
                                     lineHeight = 22.sp
@@ -497,7 +497,7 @@ fun CanonBridgeAppScreen(
                                 if (duplexOddPageWarning) {
                                     Surface(color = palette.orangeTint, shape = RoundedCornerShape(10.dp)) {
                                         Text(
-                                            "Odd page count: set aside the bottom single-sided sheet before loading backs.",
+                                            "Odd page count: the final single-sided page stays safely at the back and will not be printed on.",
                                             fontSize = 13.sp,
                                             color = palette.textPrimary,
                                             modifier = Modifier.padding(10.dp),
@@ -1077,7 +1077,7 @@ private fun PrintTab(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = selectedDoc?.displayName ?: "Select PDF or Photos",
+                            text = selectedDoc?.displayName ?: "Select PDF, Word/TXT or Photos",
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp,
                             color = if (highlightPicker) palette.blue else palette.textPrimary,
@@ -1103,7 +1103,7 @@ private fun PrintTab(
                                 "Image"
                             }
                         } else {
-                            "PDFs or multiple photos (auto-converted to PDF)"
+                            "PDF, Word (.docx/.doc), ODT/RTF/TXT, or photos"
                         }
                         Text(sub, fontSize = 13.sp, color = palette.textSecondary, style = TabularNumStyle)
                     }
@@ -1405,12 +1405,8 @@ private fun PrintTab(
                                     selected = options.pageSet,
                                     label = { it.label },
                                     onSelect = { nextSet ->
-                                        // Canon rear-tray duplex: print Odd pages in Reverse first so Page 1 lands on top, then Even Normal.
-                                        val nextOrder = when (nextSet) {
-                                            PageSet.ODD -> PageOrder.REVERSE
-                                            PageSet.EVEN, PageSet.ALL -> PageOrder.NORMAL
-                                        }
-                                        onOptionsChange(options.copy(pageSet = nextSet, pageOrder = nextOrder))
+                                        // Canon rear-tray duplex: Normal Odd (1->3->5) then flip left-to-right so Normal Even (2->4->6) prints onto 1,3,5.
+                                        onOptionsChange(options.copy(pageSet = nextSet, pageOrder = PageOrder.NORMAL))
                                     }
                                 )
                             }

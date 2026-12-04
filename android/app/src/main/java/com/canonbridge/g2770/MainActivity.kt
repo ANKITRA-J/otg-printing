@@ -42,6 +42,7 @@ import com.canonbridge.g2770.model.PrintStateStore
 import com.canonbridge.g2770.model.QualityMode
 import com.canonbridge.g2770.model.TransportPreference
 import com.canonbridge.g2770.render.DocumentPrintPipeline
+import com.canonbridge.g2770.render.OfficeDocumentConverter
 import com.canonbridge.g2770.service.DirectPrintService
 import com.canonbridge.g2770.ui.BridgeSettingsUi
 import com.canonbridge.g2770.ui.CanonBridgeAppScreen
@@ -86,6 +87,8 @@ class MainActivity : ComponentActivity() {
     private var pendingBridgeStart = false
     private var cachedImageFiles: List<File> = emptyList()
     private var generatedImagePdf: File? = null
+    private var cachedOfficeSourceUri: Uri? = null
+    private var cachedOfficeSourceName: String = ""
     private var importedImageDisplayName: String = "Photos.pdf"
     private var imagePdfRebuildJob: Job? = null
 
@@ -256,7 +259,20 @@ class MainActivity : ComponentActivity() {
                 isScanningShrike = isScanningShrike,
                 shrikeNote = shrikeNote,
                 onPickFile = {
-                    openDocLauncher.launch(arrayOf("application/pdf", "image/*"))
+                    openDocLauncher.launch(
+                        arrayOf(
+                            "application/pdf",
+                            "image/*",
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            "application/msword",
+                            "application/vnd.oasis.opendocument.text",
+                            "application/rtf",
+                            "text/rtf",
+                            "text/plain",
+                            "text/markdown",
+                            "text/csv"
+                        )
+                    )
                 },
                 onPickPhotos = {
                     pickPhotosLauncher.launch(
@@ -309,11 +325,17 @@ class MainActivity : ComponentActivity() {
                     refreshPreview()
                 },
                 onOptionsChange = { updated ->
-                    val layoutChanged = cachedImageFiles.isNotEmpty() &&
+                    val imgLayoutChanged = cachedImageFiles.isNotEmpty() &&
                         (updated.paperSize != printOptions.paperSize || updated.fitToPage != printOptions.fitToPage)
+                    val docLayoutChanged = cachedOfficeSourceUri != null &&
+                        updated.paperSize != printOptions.paperSize
                     printOptions = updated
-                    if (layoutChanged) {
+                    if (imgLayoutChanged) {
                         rebuildPdfFromCachedImages(updated)
+                    } else if (docLayoutChanged) {
+                        cachedOfficeSourceUri?.let {
+                            importOfficeDocumentAsPdf(it, cachedOfficeSourceName, resetPrintSelection = false, targetPaperSize = updated.paperSize)
+                        }
                     }
                 },
                 onStartPrint = { startPrintJob() },
@@ -333,7 +355,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onConfirmEvenStep = {
                     showDuplexDialog = false
-                    val pass2Order = if (printOptions.pageOrder == PageOrder.REVERSE) PageOrder.NORMAL else PageOrder.REVERSE
+                    val pass2Order = printOptions.pageOrder
                     printOptions = printOptions.copy(
                         pageSet = PageSet.EVEN,
                         pageOrder = pass2Order
@@ -565,24 +587,87 @@ class MainActivity : ComponentActivity() {
     private fun clearImportedImageCache() {
         cachedImageFiles.forEach { runCatching { it.delete() } }
         cachedImageFiles = emptyList()
+        cachedOfficeSourceUri = null
+        cachedOfficeSourceName = ""
         generatedImagePdf?.let { runCatching { it.delete() } }
         generatedImagePdf = null
     }
 
     private fun loadDocument(uri: Uri, resetPrintSelection: Boolean) {
         lifecycleScope.launch {
-            val (name, isPdf) = withContext(Dispatchers.IO) {
+            val (name, isPdf, isOfficeDoc) = withContext(Dispatchers.IO) {
                 val display = queryDisplayName(uri)
                 val pdf = runCatching {
                     DocumentPrintPipeline.isPdfDocument(contentResolver, uri, display)
                 }.getOrDefault(false)
-                display to pdf
+                val office = !pdf && runCatching {
+                    OfficeDocumentConverter.isSupportedDocument(contentResolver, uri, display)
+                }.getOrDefault(false)
+                Triple(display, pdf, office)
             }
-            if (isPdf) {
+            when {
+                isPdf -> {
+                    clearImportedImageCache()
+                    loadPdfDirectly(uri, name, resetPrintSelection)
+                }
+                isOfficeDoc -> {
+                    importOfficeDocumentAsPdf(uri, name, resetPrintSelection)
+                }
+                else -> {
+                    importImageUrisAsPdf(listOf(uri), forcedDisplayName = name)
+                }
+            }
+        }
+    }
+
+    private fun importOfficeDocumentAsPdf(
+        uri: Uri,
+        displayName: String,
+        resetPrintSelection: Boolean,
+        targetPaperSize: PaperSize = printOptions.paperSize
+    ) {
+        imagePdfRebuildJob?.cancel()
+        imagePdfRebuildJob = lifecycleScope.launch {
+            try {
+                printProgress = PrintProgressUi(true, 0.3f, "Converting $displayName to PDF...")
+                val pdfFile = OfficeDocumentConverter.convertToPdf(
+                    context = this@MainActivity,
+                    uri = uri,
+                    displayName = displayName,
+                    paperSize = targetPaperSize
+                )
                 clearImportedImageCache()
-                loadPdfDirectly(uri, name, resetPrintSelection)
-            } else {
-                importImageUrisAsPdf(listOf(uri), forcedDisplayName = name)
+                cachedOfficeSourceUri = uri
+                cachedOfficeSourceName = displayName
+                generatedImagePdf = pdfFile
+                val pdfUri = Uri.fromFile(pdfFile)
+                selectedUri = pdfUri
+                if (resetPrintSelection) {
+                    previewPageIndex = 0
+                    resumePageRange = null
+                    needsPrinterReset = false
+                    PrintStateStore.clearResumeCheckpoint(this@MainActivity)
+                    printOptions = printOptions.copy(
+                        pageSet = PageSet.ALL,
+                        pageOrder = PageOrder.NORMAL,
+                        pageRanges = "",
+                        fastPhotoMode = false
+                    )
+                }
+                val meta = DocumentPrintPipeline.inspectDocument(this@MainActivity, pdfUri, displayName)
+                selectedDoc = meta
+                previewPageIndex = previewPageIndex.coerceIn(0, (meta.pageCount - 1).coerceAtLeast(0))
+                statusMessage = "$displayName converted to ${meta.pageCount}-page PDF"
+                refreshPreview()
+            } catch (t: Throwable) {
+                selectedUri = null
+                selectedDoc = null
+                val old = previewBitmap
+                previewBitmap = null
+                old?.recycle()
+                statusMessage = "Failed to open document: ${t.message}"
+            } finally {
+                printProgress = PrintProgressUi(false)
             }
         }
     }

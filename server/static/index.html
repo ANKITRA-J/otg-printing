@@ -166,6 +166,7 @@
           </div>
           <div class="row">
             <button class="secondary" type="button" onclick="refreshStatus()">Refresh</button>
+            <button class="secondary" type="button" onclick="nozzleCheck()">Nozzle Check</button>
             <button class="secondary" type="button" onclick="softReset()">Reset Printer</button>
           </div>
         </div>
@@ -175,9 +176,9 @@
       <div class="card">
         <form id="printForm" onsubmit="handlePrint(event)">
           <div id="dropZone" class="dropzone" onclick="document.getElementById('fileInput').click()">
-            <input id="fileInput" type="file" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
-            <div style="font-weight:600;">Tap or drop a PDF, JPG, or PNG here</div>
-            <div class="muted">Max 25 MB · Deleted immediately after spooling</div>
+            <input id="fileInput" type="file" accept=".jpg,.jpeg,.png,.pdf,.doc,.docx,.odt,.rtf,.txt,.md,.csv,image/jpeg,image/png,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text,application/rtf,text/plain" />
+            <div style="font-weight:600;">Tap or drop PDF, Word (.docx/.doc), TXT, JPG, or PNG</div>
+            <div class="muted">Max 25 MB · Auto-converts docs to PDF · Deleted immediately after spooling</div>
             <div id="previewBox" class="preview-box hidden"></div>
           </div>
 
@@ -289,19 +290,15 @@
       setSeg('pageSet', val, 'pageSetSeg', btn);
       const orderBtns = document.querySelectorAll('#orderSeg button');
       if (orderBtns.length === 2) {
-        if (val === 'odd') {
-          setSeg('outputOrder', 'reverse', 'orderSeg', orderBtns[1]);
-        } else {
-          setSeg('outputOrder', 'normal', 'orderSeg', orderBtns[0]);
-        }
+        setSeg('outputOrder', 'normal', 'orderSeg', orderBtns[0]);
       }
       const tip = document.getElementById('duplexTip');
       if (val === 'odd') {
         tip.classList.remove('hidden');
-        tip.textContent = 'Step 1 (Odd · Reverse): Prints 5, 3, 1 so Page 1 lands on top. Keep the file selected, flip stack (blank side facing you) into the rear tray, then choose Even (1 → N).';
+        tip.textContent = 'Pass 1 (Odd · 1 → 3 → 5): Prints 1, 3, 5 so flipping left-to-right puts Page 1 in front. Flip left-to-right like turning a book page (blank backs facing you) into rear tray, then run Even (1 → N).';
       } else if (val === 'even') {
         tip.classList.remove('hidden');
-        tip.textContent = 'Step 2 (Even · 1 → N): Place printed stack into rear tray with blank side facing you and Page 1 sheet in front (set aside any bottom single-sided sheet if odd page count).';
+        tip.textContent = 'Pass 2 (Even · 2 → 4 → 6): Ensure stack was flipped left-to-right (blank backs facing you, Page 1 sheet in front). After printing, flip the finished stack left-to-right once to read 1..N in order.';
       } else {
         tip.classList.add('hidden');
       }
@@ -322,17 +319,27 @@
       const sizeText = selectedFile.size >= 1048576
         ? `${(selectedFile.size / 1048576).toFixed(2)} MB`
         : `${Math.max(1, Math.round(selectedFile.size / 1024))} KB`;
-      const isPdf = selectedFile.name.toLowerCase().endsWith('.pdf') || selectedFile.type === 'application/pdf';
-      let thumbHtml = '<div class="pdf-badge">PDF</div>';
-      if (!isPdf && selectedFile.type.startsWith('image/')) {
+      const lower = selectedFile.name.toLowerCase();
+      const isImg = !lower.endsWith('.pdf') && selectedFile.type.startsWith('image/');
+      const badge = lower.endsWith('.pdf') ? 'PDF' : (lower.split('.').pop() || 'DOC').toUpperCase().slice(0, 4);
+      let thumbHtml = `<div class="pdf-badge">${escapeHtml(badge)}</div>`;
+      if (isImg) {
         previewUrl = URL.createObjectURL(selectedFile);
         thumbHtml = `<img src="${previewUrl}" alt="preview" />`;
       }
       box.innerHTML = `${thumbHtml}<div style="min-width:0;flex:1;">
         <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(selectedFile.name)}</div>
         <div class="muted">${sizeText}</div>
-      </div>`;
+      </div>
+      <button class="danger" type="button" onclick="clearSelectedFile(event)">Remove</button>`;
       box.classList.remove('hidden');
+    }
+
+    function clearSelectedFile(ev) {
+      if (ev) ev.stopPropagation();
+      document.getElementById('fileInput').value = '';
+      setSelectedFile(null);
+      document.getElementById('printMsg').textContent = '';
     }
 
     const fileInput = document.getElementById('fileInput');
@@ -505,6 +512,21 @@
 
     async function softReset() {
       await fetch('/api/printer/reset', {method: 'POST'});
+      await refreshStatus();
+    }
+
+    async function nozzleCheck() {
+      const msg = document.getElementById('printMsg');
+      msg.style.color = '#bae6fd';
+      msg.textContent = 'Sending Canon nozzle check...';
+      const res = await fetch('/api/printer/nozzle-check', {method: 'POST'});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        msg.style.color = '#fca5a5';
+        msg.textContent = data.detail || 'Nozzle check failed';
+      } else {
+        msg.textContent = 'Queued Canon Nozzle Check';
+      }
       await refreshStatus();
     }
 

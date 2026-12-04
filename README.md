@@ -4,7 +4,7 @@ Turn a **USB-only printer** into a full standalone **wireless + mobile printer**
 
 > [!NOTE]
 > **Hardware Status — Tested on Canon PIXMA G2770 (`04a9:18f5`)**
-> Every path (Android USB-C OTG, Shrike-Fi standalone Wi-Fi streaming, Fast Photo compression, hardware Nozzle Check, Reverse-Odd Manual Duplex, and background Foreground Service printing) is hardware-verified on the **Canon PIXMA G2770** (`MFG:Canon;MDL:G2070 series`) using a **Vicharak Shrike-Fi (ESP32-S3)** board and a powered USB 2.0 hub. See [Extending to Other Printers & Adding Your Requirements](#6-extending-to-other-printers--contributing) below to request or add support for other USB-only printers.
+> Every path (Android USB-C OTG, Shrike-Fi standalone Wi-Fi streaming, Fast Photo compression, hardware Nozzle Check, Manual Duplex, Word/ODT/RTF/TXT document conversion, and background Foreground Service printing) is hardware-verified on the **Canon PIXMA G2770** (`MFG:Canon;MDL:G2070 series`) using a **Vicharak Shrike-Fi (ESP32-S3)** board and a powered USB 2.0 hub. See [Extending to Other Printers & Adding Your Requirements](#6-extending-to-other-printers--contributing) below to request or add support for other USB-only printers.
 
 <table>
   <tr>
@@ -22,7 +22,7 @@ Turn a **USB-only printer** into a full standalone **wireless + mobile printer**
 ### Three Printing Modes in One Repo
 1. **Phone → Shrike-Fi (ESP32-S3) Over Home Wi-Fi (`firmware/`, `android/`):** Plug the ESP32-S3 into your USB-only printer once (with 5V VBUS via powered USB hub). Any Android phone on the same Wi-Fi discovers `canon-g2770.local` / `:9101` automatically, renders PDFs & photos on-device to `600 DPI` `PWG-Raster` + IVEC XML, and streams straight over TCP `:9102`.
 2. **Phone → Printer Direct Over USB-C OTG (`android/`):** Plug a Type-C Android phone straight into the printer with a USB-C to USB-B cable or OTG adapter — zero Wi-Fi or router required.
-3. **Docker / Linux CUPS + Web UI + AirPrint Relay (`server/`, `cups-backend/`):** Optional web print portal (`:8080`), IPP/AirPrint queue (`:631`), and WebSocket device bridge (`ws://` / `wss://`) for Mac, Windows, iPhone, or remote over-the-internet printing.
+3. **Docker / Linux CUPS + Web UI + Cloud Portal (`server/`, `cups-backend/`, `web-netlify/`):** Optional Docker CUPS queue (`cnijfilter2` + headless LibreOffice `.docx`/`.doc`/`.odt`/`.rtf`/`.txt` -> PDF conversion), IPP/AirPrint queue (`:631`), WebSocket device bridge (`ws://` / `wss://`), and an optional static Netlify + Serverless Function web UI (`web-netlify/`) protected by a server-verified `HttpOnly` password session with direct signed-ticket uploads up to `25 MB`.
 
 ---
 
@@ -35,23 +35,23 @@ No root, no paid app, and no PC needed: modern Android phones handle rendering a
 - **Full Native Print Controls:**
   - **Paper Sizes:** A4, A4 Borderless, 4" × 6", 4" × 6" Borderless, 5" × 7", 5" × 7" Borderless, Letter, A5, Legal (native Canon `cnijfilter2` `600 DPI` raster geometry).
   - **Media Types:** Plain Paper, Photo Paper Plus Glossy II, Glossy Photo Paper, Matte Photo Paper, Photo Paper, High Resolution Paper.
-  - **Photos & Multi-Image Printing:** Native Android **Photos** picker (`PickMultipleVisualMedia`, up to 20 images at once) plus Share/Files import supporting JPG, PNG, WEBP, HEIC/HEIF, automatically normalized (EXIF rotation, safe memory decode) and converted into a standard printable multi-page PDF matching your selected paper size and `Scale to Fit` / Fill setting.
-  - **Color, Fast Photo & Canon Manual Duplex:** Color & Black & White, **Fast Photo Mode** (halves Wi-Fi photo payload size on plain/borderless transfers), Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **Reverse-Odd Manual Duplex** (selecting **Odd** automatically prints `5 -> 3 -> 1` in **Reverse** first so Page 1 lands on top, then prompts you to flip once and runs **Even** forward `2 -> 4 -> ...` just like Canon's desktop driver), official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`), and Apple Light/Dark themes (`Auto` / `Light` / `Dark`).
+  - **Word, ODT, RTF, TXT, PDF & Multi-Photo Printing:** Opens and converts `.docx`, `.odt`, `.rtf`, `.txt`, `.md`, and `.csv` natively offline into paginated PDFs (preserving headings, tables, bullets, and embedded images in `.docx` via a pure-Kotlin parser), includes a native Android **Photos** picker (`PickMultipleVisualMedia`, up to 20 images at once) + Share/Files import for JPG, PNG, WEBP, HEIC/HEIF, and combines/normalizes everything into a standard printable PDF matching your paper size and `Scale to Fit` / Fill setting.
+  - **Color, Fast Photo & Canon Manual Duplex:** Color & Black & White, **Fast Photo Mode** (halves Wi-Fi photo payload size on plain/borderless transfers), Copies (`1–20`), Scale to Fit, Live-validated Page Ranges (`1-5, 8`), Page Order (`First to Last` / `Reverse`), **Canon Manual Duplex** (`Odd` prints `1 -> 3 -> 5` so flipping the stack left-to-right like a book page puts Page `1` in front of the rear tray with blank backs facing you, then `Even` prints `2 -> 4 -> 6`; flipping once at the end leaves `1..N` in exact order with odd trailing pages untouched at the back), official Canon firmware maintenance **Nozzle Check** (`TestPrint` `nozzle_check`), and Apple Light/Dark themes (`Auto` / `Light` / `Dark`).
 - **Direct Phone → Shrike-Fi Wi-Fi Mode (Zero Mac / Zero Cloud):**
   - Automatically discovers Shrike-Fi on home Wi-Fi (`_canonbridge._tcp` mDNS + `:9101/healthz`) and streams phone-rendered PWG-Raster + Canon IVEC XML straight to Shrike-Fi (`:9102`) with no PC, cloud VM, or USB cable on your phone.
 - **Background Foreground Print Service, Persistent Resume & Pre-Flight Health:** Runs active USB-C and Shrike-Fi Wi-Fi print jobs inside an Android Foreground Service (`DirectPrintService`) with a live progress notification + Stop button so switching apps, locking the screen, or swiping the UI from Recents does not interrupt streaming (note: Android Settings → Force Stop kills the whole app process). Checks printer & paper readiness (`GET /healthz`, `GET_PORT_STATUS`, auto `/api/reset` if busy/wedged) before rendering, aborts fast on Canon IVEC hardware errors (`paper_empty`, `cover_open`, `paper_jam`), serializes `:9102` streams across the app and System Print Service, includes a one-tap **Allow Unrestricted Background** setting against OEM Doze throttling, and persists job history + multi-page **Resume P.<range>** checkpoints across restarts.
 - **Native Android Integration:**
   - Registers as an Android **System Print Service** (`Settings -> Printing -> Canon G2770 Print`) with live USB attach/permission state tracking so WhatsApp, Chrome, Files, Gallery, and PDF viewers can print directly from the Android Print sheet.
-  - Registers as an Android **Share / Open With** target (`SEND`, `SEND_MULTIPLE`, `VIEW`) for PDFs (`application/pdf`, `application/x-pdf`, generic file manager/WhatsApp `*/*` shares) and images (`image/*`).
+  - Registers as an Android **Share / Open With** target (`SEND`, `SEND_MULTIPLE`, `VIEW`) for PDFs (`application/pdf`, `application/x-pdf`), Word/text documents (`.docx`, `.doc`, `.odt`, `.rtf`, `.txt`, `.md`), images (`image/*`), and generic file manager/WhatsApp shares.
   - Streams large documents in **256-row banded strips** to avoid OutOfMemory crashes on multi-page PDFs.
 - **Optional Android USB Wireless Bridge Mode:** Runs an Android Foreground Service connecting to `server/` over WebSocket (`ws://` / `wss://`) and a remote Cloud Print tab to upload files through the relay.
 
 ### Install APK / Build From Source
 
-- Prebuilt Release APK: [CanonG2770Print-v1.0.12.apk](releases/CanonG2770Print-v1.0.12.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
+- Prebuilt Release APK: [CanonG2770Print-v1.0.13.apk](releases/CanonG2770Print-v1.0.13.apk) (built from `android/app/build/outputs/apk/release/app-release.apk`)
 - Install to a phone connected over ADB:
   ```sh
-  adb install -r releases/CanonG2770Print-v1.0.12.apk
+  adb install -r releases/CanonG2770Print-v1.0.13.apk
   ```
 - Build & run Android unit tests (`minSdk 26`, `targetSdk 34`, JDK 17):
   ```sh
@@ -95,7 +95,7 @@ No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmw
 # Upgrade firmware only later (preserves home Wi-Fi already saved in ESP32 NVS):
 ./flash.sh --flash-only
 
-# Optional: also install CanonG2770Print-v1.0.12.apk onto a USB-connected phone via adb:
+# Optional: also install CanonG2770Print-v1.0.13.apk onto a USB-connected phone via adb:
 ./flash.sh --flash-only --install-apk
 ```
 
