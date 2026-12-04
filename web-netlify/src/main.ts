@@ -18,6 +18,7 @@ interface PrintJob {
   status: string
   detail: string
   bytes_sent: number
+  cached_doc_id?: string
 }
 
 interface RelayStatusPayload {
@@ -40,6 +41,7 @@ const DIRECT_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024
 
 let activeUploadBlob: File | Blob | null = null
 let activeUploadName = ""
+let activeCachedDocId = ""
 let activeDuplexMode: "single" | "duplex" | "custom" = "single"
 let pollHandle: number | null = null
 let activeObjectUrl: string | null = null
@@ -145,6 +147,13 @@ function renderStatus(data: RelayStatusPayload): void {
   renderJobs(data.jobs ?? [])
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B"
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
 function renderJobs(jobs: PrintJob[]): void {
   const list = $("jobsList")
   list.replaceChildren()
@@ -177,7 +186,7 @@ function renderJobs(jobs: PrintJob[]): void {
 
     const detailRow = document.createElement("div")
     detailRow.className = "muted micro"
-    detailRow.textContent = `${job.detail || "Queued"} · ${(job.bytes_sent || 0).toLocaleString()} bytes`
+    detailRow.textContent = `${job.detail || "Queued"} · ${formatBytes(job.bytes_sent || 0)}`
 
     meta.append(nameRow, detailRow)
 
@@ -296,6 +305,7 @@ async function handleSelectedFiles(fileList: FileList | null): Promise<void> {
   }
 
   cachedMultiImages = []
+  activeCachedDocId = ""
   const pdfFiles = files.filter(
     (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"),
   )
@@ -376,6 +386,7 @@ function resetPreviewState(): void {
 function clearSelectedFile(): void {
   activeUploadBlob = null
   activeUploadName = ""
+  activeCachedDocId = ""
   cachedMultiImages = []
   ;($("fileInput") as HTMLInputElement).value = ""
   $("filePreview").replaceChildren()
@@ -646,83 +657,125 @@ async function showDocumentPreview(file: File): Promise<void> {
 
 async function submitPrint(overridePageSet?: "odd" | "even", overrideOrder?: "normal" | "reverse"): Promise<void> {
   const msg = $("printMsg")
-  const btn = $("printBtn") as HTMLButtonElement
+  const submitBtns = ["printBtn", "printOddBtn", "printEvenBtn"].map((id) => $(id) as HTMLButtonElement)
   if (!activeUploadBlob) {
     msg.className = "feedback err"
     msg.textContent = "Select a PDF or photo first."
     return
   }
 
-  btn.disabled = true
+  for (const b of submitBtns) b.disabled = true
   msg.className = "feedback"
   msg.textContent = "Preparing print job..."
 
-  const form = new FormData()
-  form.append("file", activeUploadBlob, activeUploadName)
-  form.append("page_size", ($("paperSize") as HTMLSelectElement).value)
-  form.append("media_type", ($("mediaType") as HTMLSelectElement).value)
-  form.append("color_mode", ($("colorMode") as HTMLInputElement).value)
-  form.append("copies", ($("copiesInput") as HTMLInputElement).value)
-  form.append("fit_to_page", ($("fitToPage") as HTMLInputElement).checked ? "true" : "false")
+  const pageSize = ($("paperSize") as HTMLSelectElement).value
+  const mediaType = ($("mediaType") as HTMLSelectElement).value
+  const colorMode = ($("colorMode") as HTMLInputElement).value
+  const copies = Number(($("copiesInput") as HTMLInputElement).value || "1")
+  const fitToPage = ($("fitToPage") as HTMLInputElement).checked
 
+  let pageSet = "all"
+  let outputOrder = "normal"
+  let pageRanges = ""
   if (overridePageSet) {
-    form.append("page_set", overridePageSet)
-    form.append("output_order", overrideOrder ?? "normal")
-    form.append("page_ranges", "")
+    pageSet = overridePageSet
+    outputOrder = overrideOrder ?? "normal"
   } else if (activeDuplexMode === "custom") {
-    form.append("page_set", ($("pageSet") as HTMLSelectElement).value)
-    form.append("output_order", ($("outputOrder") as HTMLSelectElement).value)
-    form.append("page_ranges", ($("pageRanges") as HTMLInputElement).value.trim())
-  } else {
-    form.append("page_set", "all")
-    form.append("output_order", "normal")
-    form.append("page_ranges", "")
+    pageSet = ($("pageSet") as HTMLSelectElement).value
+    outputOrder = ($("outputOrder") as HTMLSelectElement).value
+    pageRanges = ($("pageRanges") as HTMLInputElement).value.trim()
   }
 
   try {
-    let targetUrl = "/api/print"
-    let directMode = false
+    let res: Response | null = null
+    let reusedCache = false
 
-    if (activeUploadBlob.size > DIRECT_UPLOAD_THRESHOLD_BYTES) {
-      msg.textContent = "Minting single-use HTTPS upload ticket..."
-      const tkRes = await apiFetch("/api/upload-ticket", { method: "POST" })
-      const tkData = (await tkRes.json().catch(() => ({}))) as {
-        detail?: string
-        direct_print_url?: string
-        max_upload_bytes?: number
+    if (activeCachedDocId) {
+      msg.textContent = "Reusing converted file on relay (instant queue)..."
+      const cachedRes = await apiFetch("/api/print/cached", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          doc_id: activeCachedDocId,
+          page_size: pageSize,
+          media_type: mediaType,
+          color_mode: colorMode,
+          copies,
+          page_set: pageSet,
+          page_ranges: pageRanges,
+          output_order: outputOrder,
+          fit_to_page: fitToPage,
+        }),
+      })
+      if (cachedRes.status === 404) {
+        activeCachedDocId = ""
+      } else {
+        res = cachedRes
+        reusedCache = true
       }
-      if (!tkRes.ok || !tkData.direct_print_url) {
-        throw new Error(tkData.detail || "Could not obtain upload ticket")
-      }
-      if (tkData.max_upload_bytes && activeUploadBlob.size > tkData.max_upload_bytes) {
-        throw new Error(
-          `File exceeds relay max of ${Math.floor(tkData.max_upload_bytes / (1024 * 1024))} MB`,
-        )
-      }
-      targetUrl = tkData.direct_print_url
-      directMode = true
-      msg.textContent = "Uploading directly over HTTPS..."
-    } else {
-      msg.textContent = "Uploading print job..."
     }
 
-    const res = directMode
-      ? await fetch(targetUrl, { method: "POST", body: form })
-      : await apiFetch(targetUrl, { method: "POST", body: form })
+    if (!res) {
+      const form = new FormData()
+      form.append("file", activeUploadBlob, activeUploadName)
+      form.append("page_size", pageSize)
+      form.append("media_type", mediaType)
+      form.append("color_mode", colorMode)
+      form.append("copies", String(copies))
+      form.append("fit_to_page", fitToPage ? "true" : "false")
+      form.append("page_set", pageSet)
+      form.append("output_order", outputOrder)
+      form.append("page_ranges", pageRanges)
+
+      let targetUrl = "/api/print"
+      let directMode = false
+
+      if (activeUploadBlob.size > DIRECT_UPLOAD_THRESHOLD_BYTES) {
+        msg.textContent = "Minting single-use HTTPS upload ticket..."
+        const tkRes = await apiFetch("/api/upload-ticket", { method: "POST" })
+        const tkData = (await tkRes.json().catch(() => ({}))) as {
+          detail?: string
+          direct_print_url?: string
+          max_upload_bytes?: number
+        }
+        if (!tkRes.ok || !tkData.direct_print_url) {
+          throw new Error(tkData.detail || "Could not obtain upload ticket")
+        }
+        if (tkData.max_upload_bytes && activeUploadBlob.size > tkData.max_upload_bytes) {
+          throw new Error(
+            `File exceeds relay max of ${Math.floor(tkData.max_upload_bytes / (1024 * 1024))} MB`,
+          )
+        }
+        targetUrl = tkData.direct_print_url
+        directMode = true
+        msg.textContent = "Uploading directly over HTTPS..."
+      } else {
+        msg.textContent = "Uploading print job..."
+      }
+
+      res = directMode
+        ? await fetch(targetUrl, { method: "POST", body: form })
+        : await apiFetch(targetUrl, { method: "POST", body: form })
+    }
 
     const data = (await res.json().catch(() => ({}))) as { detail?: string; job?: PrintJob }
     if (!res.ok) {
       throw new Error(data.detail || `Upload failed (${res.status})`)
     }
 
+    if (data.job?.cached_doc_id) {
+      activeCachedDocId = data.job.cached_doc_id
+    }
     msg.className = "feedback ok"
-    msg.textContent = `Queued ${data.job?.filename ?? activeUploadName}`
+    msg.textContent = reusedCache
+      ? `Queued ${data.job?.filename ?? activeUploadName} (cached · no re-upload)`
+      : `Queued ${data.job?.filename ?? activeUploadName}`
     await refreshStatus()
   } catch (err) {
     msg.className = "feedback err"
     msg.textContent = err instanceof Error ? err.message : "Print submission failed"
   } finally {
-    btn.disabled = false
+    for (const b of submitBtns) b.disabled = false
   }
 }
 
@@ -812,6 +865,7 @@ function wireControls(): void {
   })
   $("paperSize").addEventListener("change", async () => {
     if (cachedMultiImages.length > 1) {
+      activeCachedDocId = ""
       const paperSize = ($("paperSize") as HTMLSelectElement).value
       activeUploadBlob = await combineImagesToPdf(cachedMultiImages, paperSize)
       activeUploadName = `photos-${cachedMultiImages.length}.pdf`
@@ -845,6 +899,10 @@ function wireControls(): void {
   $("nozzleCheckBtn").addEventListener("click", () =>
     void triggerMaintenance("/api/printer/nozzle-check", "Canon Nozzle Check"),
   )
+  $("clearJobsBtn").addEventListener("click", async () => {
+    await apiFetch("/api/jobs/clear", { method: "POST" }).catch(() => {})
+    await refreshStatus()
+  })
 }
 
 function wireAuth(): void {

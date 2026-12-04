@@ -31,9 +31,9 @@ from .protocol import (
 CANCEL_MARKER = 0xFFFFFFFF
 MAX_PRINTER_PAUSE_WAIT_S = 300.0
 KEEPALIVE_SLICE_S = 15.0
-IDLE_RECEIVE_TIMEOUT_S = 18.0
-PONG_RECEIVE_TIMEOUT_S = 10.0
-DEAD_LINK_TIMEOUT_S = 32.0
+IDLE_RECEIVE_TIMEOUT_S = 25.0
+PONG_RECEIVE_TIMEOUT_S = 15.0
+DEAD_LINK_TIMEOUT_S = 45.0
 
 
 class _BackendCanceled(Exception):
@@ -58,6 +58,7 @@ class PrintJobRecord:
     detail: str = ""
     cups_job_id: str = ""
     bytes_sent: int = 0
+    cached_doc_id: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -77,6 +78,7 @@ class PrintJobRecord:
             "detail": self.detail,
             "cups_job_id": self.cups_job_id,
             "bytes_sent": self.bytes_sent,
+            "cached_doc_id": self.cached_doc_id,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -198,6 +200,14 @@ class BridgeHub:
 
     def list_jobs(self) -> List[Dict[str, Any]]:
         return [j.to_dict() for j in reversed(self.jobs)]
+
+    def clear_finished_jobs(self) -> int:
+        """Drop finished/errored jobs while preserving queued and actively printing jobs."""
+        kept = [j for j in self.jobs if j.status in ("queued", "printing")]
+        removed = len(self.jobs) - len(kept)
+        self.jobs = deque(kept, maxlen=self.jobs.maxlen)
+        self._jobs_by_id = {j.job_id: j for j in self.jobs}
+        return removed
 
     async def start_unix_server(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -498,10 +508,14 @@ class BridgeHub:
                 if stream.error_code:
                     raise RuntimeError(f"{stream.error_code}: {stream.error_detail}")
 
-                # Match cnijlgmon3 behavior: if printer emitted IVEC processing status, wait until idle
+                # Firmware disables Bulk IN on job_done, so an idle IVEC packet may never arrive.
+                # Wait briefly (2s) in case one is already in flight, then complete cleanly.
                 if stream.saw_processing and not sess.idle_event.is_set():
-                    self.update_job(job_id, status="printing", detail="Printer finishing pages")
-                    await self._wait_with_keepalive(sess, sess.idle_event, stream, max_wait_s=180.0)
+                    self.update_job(job_id, status="printing", detail="Finishing print job")
+                    try:
+                        await asyncio.wait_for(sess.idle_event.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
 
                 cups_state = "+media-empty-error" if sess.paper_empty else "-media-empty-error"
                 if sess.printer_state.get("state") in ("processing", "printing", "busy") and not sess.paper_empty:

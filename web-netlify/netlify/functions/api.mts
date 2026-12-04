@@ -83,13 +83,19 @@ async function forwardJsonRelay(
   relay: { url: string; token: string },
   path: string,
   method: "GET" | "POST",
+  body?: string,
 ): Promise<Response> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${relay.token}`,
+    Accept: "application/json",
+  }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json"
+  }
   const upstream = await fetch(`${relay.url}${path}`, {
     method,
-    headers: {
-      Authorization: `Bearer ${relay.token}`,
-      Accept: "application/json",
-    },
+    headers,
+    body,
     signal: AbortSignal.timeout(15_000),
   })
   const text = await upstream.text()
@@ -186,6 +192,15 @@ export default async (req: Request, _context: Context): Promise<Response> => {
 
     if (req.method === "POST" && pathname === "/api/printer/nozzle-check") {
       return await forwardJsonRelay(relay, "/api/printer/nozzle-check", "POST")
+    }
+
+    if (req.method === "POST" && pathname === "/api/jobs/clear") {
+      return await forwardJsonRelay(relay, "/api/jobs/clear", "POST")
+    }
+
+    if (req.method === "POST" && pathname === "/api/print/cached") {
+      const jsonBody = await req.text()
+      return await forwardJsonRelay(relay, "/api/print/cached", "POST", jsonBody)
     }
 
     const cancelMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/.exec(pathname)

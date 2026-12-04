@@ -2,10 +2,14 @@ import asyncio
 import base64
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import hashlib
 import hmac
 import logging
 from pathlib import Path
+import re
+import secrets
+import shutil
 import time
 from typing import Deque, Dict, Optional
 import uuid
@@ -163,19 +167,81 @@ def require_print_auth(request: Request) -> str:
     raise HTTPException(status_code=401, detail="Authentication required")
 
 
+MAX_CACHED_DOCS = 4
+_CACHED_DOC_ID_RE = re.compile(r"^doc-[A-Za-z0-9_-]{8,32}$")
+
+
+@dataclass
+class CachedPrintDoc:
+    doc_id: str
+    path: Path
+    filename: str
+    ext: str
+    created_at: float
+
+
+_CACHED_DOCS: Dict[str, CachedPrintDoc] = {}
+
+
+def _cache_dir() -> Path:
+    return SETTINGS.upload_dir.parent / f"{SETTINGS.upload_dir.name}-cache"
+
+
 def _cleanup_stale_uploads(max_age_seconds: int) -> int:
     if not SETTINGS.upload_dir.exists():
         return 0
     cutoff = time.time() - max_age_seconds
     removed = 0
-    for entry in SETTINGS.upload_dir.iterdir():
-        try:
-            if entry.is_file() and entry.stat().st_mtime < cutoff:
-                entry.unlink()
-                removed += 1
-        except OSError:
-            pass
+    for target_dir in (SETTINGS.upload_dir, _cache_dir()):
+        if not target_dir.exists():
+            continue
+        for entry in target_dir.iterdir():
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    for doc_id in list(_CACHED_DOCS):
+        entry = _CACHED_DOCS[doc_id]
+        if entry.created_at < cutoff or not entry.path.is_file():
+            _CACHED_DOCS.pop(doc_id, None)
     return removed
+
+
+def _store_cached_doc(doc_id: str, ready_file: Path, orig_name: str) -> CachedPrintDoc:
+    cdir = _cache_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    ext = ready_file.suffix.lower() or ".bin"
+    dest = cdir / f"{doc_id}{ext}"
+    shutil.copyfile(ready_file, dest)
+    record = CachedPrintDoc(
+        doc_id=doc_id,
+        path=dest,
+        filename=orig_name[:80],
+        ext=ext,
+        created_at=time.time(),
+    )
+    _CACHED_DOCS[doc_id] = record
+    while len(_CACHED_DOCS) > MAX_CACHED_DOCS:
+        oldest_id = min(_CACHED_DOCS, key=lambda k: _CACHED_DOCS[k].created_at)
+        old_entry = _CACHED_DOCS.pop(oldest_id, None)
+        if old_entry and old_entry.path.is_file():
+            try:
+                old_entry.path.unlink()
+            except OSError:
+                pass
+    return record
+
+
+def _get_cached_doc(doc_id: str) -> CachedPrintDoc:
+    if not _CACHED_DOC_ID_RE.match(doc_id):
+        raise HTTPException(status_code=400, detail="Invalid cached doc_id")
+    entry = _CACHED_DOCS.get(doc_id)
+    if not entry or not entry.path.is_file() or (time.time() - entry.created_at) > SETTINGS.upload_dir_ttl_seconds:
+        _CACHED_DOCS.pop(doc_id, None)
+        raise HTTPException(status_code=404, detail="Cached document expired; re-upload file")
+    return entry
 
 
 def _validate_magic_bytes(filename: str, head: bytes) -> str:
@@ -297,6 +363,132 @@ async def api_jobs(_user: str = Depends(require_auth)):
     return {"jobs": HUB.list_jobs()}
 
 
+class CachedPrintRequest(BaseModel):
+    doc_id: str
+    page_size: str = "A4"
+    media_type: str = "plain"
+    color_mode: str = "color"
+    copies: int = 1
+    page_set: str = "all"
+    page_ranges: str = ""
+    output_order: str = "normal"
+    fit_to_page: bool = True
+
+
+def _launch_print_job(
+    *,
+    job_id: str,
+    orig_name: str,
+    ext: str,
+    src_path: Path,
+    page_size: str,
+    media_type: str,
+    color_mode: str,
+    copies: int,
+    page_set: str,
+    page_ranges: str,
+    output_order: str,
+    fit_to_page: bool,
+    cached_doc_id: str,
+    is_cached_source: bool,
+) -> PrintJobRecord:
+    rec = PrintJobRecord(
+        job_id=job_id,
+        filename=orig_name[:80],
+        paper_size=page_size,
+        media_type=media_type,
+        color_mode=color_mode,
+        copies=copies,
+        page_set=page_set,
+        page_ranges=page_ranges,
+        output_order=output_order,
+        fit_to_page=fit_to_page,
+        status="queued",
+        detail="Spooling cached PDF to CUPS" if is_cached_source else "Submitting to CUPS",
+        cached_doc_id=cached_doc_id,
+    )
+    HUB.register_job(rec)
+
+    if SETTINGS.print_mode == "direct_raw":
+        async def _run_direct_raw(path: Path) -> None:
+            async def file_iter():
+                with path.open("rb") as f:
+                    while True:
+                        buf = f.read(SETTINGS.chunk_size)
+                        if not buf:
+                            break
+                        yield buf
+
+            try:
+                if not is_cached_source and cached_doc_id:
+                    await asyncio.to_thread(_store_cached_doc, cached_doc_id, path, orig_name)
+                await HUB.stream_raw_bytes("device1", job_id, file_iter())
+            except Exception as exc:
+                logger.exception("direct_raw job %s failed: %s", job_id, exc)
+                HUB.update_job(job_id, status="error", detail=str(exc))
+            finally:
+                if not is_cached_source:
+                    try:
+                        if path.exists():
+                            path.unlink()
+                    except OSError:
+                        pass
+
+        asyncio.create_task(_run_direct_raw(src_path))
+    else:
+        async def _run_cups_pipeline(path: Path) -> None:
+            conv_pdf: Optional[Path] = None
+            try:
+                print_path = path
+                if not is_cached_source:
+                    if ext in (".jpg", ".png"):
+                        HUB.update_job(job_id, detail="Optimizing image for 600 DPI")
+                        await asyncio.to_thread(optimize_image_for_print, path, page_size)
+                    elif ext in OFFICE_TO_PDF_EXTENSIONS:
+                        HUB.update_job(job_id, detail="Converting document to PDF")
+                        conv_pdf = await asyncio.to_thread(convert_office_doc_to_pdf, path, SETTINGS.upload_dir)
+                        print_path = conv_pdf
+                    if cached_doc_id:
+                        await asyncio.to_thread(_store_cached_doc, cached_doc_id, print_path, orig_name)
+                HUB.update_job(job_id, detail="Spooling to CUPS")
+                cups_job_id = await asyncio.to_thread(
+                    submit_cups_job,
+                    SETTINGS.cups_printer_name,
+                    print_path,
+                    orig_name,
+                    job_id,
+                    page_size,
+                    media_type,
+                    color_mode,
+                    copies,
+                    page_set,
+                    page_ranges,
+                    output_order,
+                    fit_to_page,
+                )
+                HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
+            except Exception as exc:
+                logger.exception("CUPS job %s failed: %s", job_id, exc)
+                HUB.update_job(job_id, status="error", detail=str(exc))
+            finally:
+                leftovers = (conv_pdf,) if is_cached_source else (path, conv_pdf)
+                for leftover in leftovers:
+                    if leftover and leftover.exists():
+                        try:
+                            leftover.unlink()
+                        except OSError:
+                            pass
+
+        asyncio.create_task(_run_cups_pipeline(src_path))
+    return rec
+
+
+@app.post("/api/jobs/clear")
+async def api_clear_jobs(_user: str = Depends(require_auth)):
+    removed = HUB.clear_finished_jobs()
+    return {"ok": True, "removed": removed, "jobs": HUB.list_jobs()}
+
+
 @app.post("/api/jobs/{job_id}/cancel")
 async def api_cancel_job(job_id: str, _user: str = Depends(require_auth)):
     rec = await HUB.cancel_job(job_id, device_id="device1")
@@ -405,10 +597,12 @@ async def api_print(
                     )
                 out.write(chunk)
 
-        rec = PrintJobRecord(
+        rec = _launch_print_job(
             job_id=job_id,
-            filename=orig_name[:80],
-            paper_size=page_size,
+            orig_name=orig_name,
+            ext=ext,
+            src_path=temp_path,
+            page_size=page_size,
             media_type=media_type,
             color_mode=color_mode,
             copies=copies,
@@ -416,78 +610,10 @@ async def api_print(
             page_ranges=page_ranges,
             output_order=output_order,
             fit_to_page=fit_to_page,
-            status="queued",
-            detail="Submitting to CUPS",
+            cached_doc_id=f"doc-{secrets.token_urlsafe(12)}",
+            is_cached_source=False,
         )
-        HUB.register_job(rec)
-
-        if SETTINGS.print_mode == "direct_raw":
-            # Development/simulation mode: stream file bytes directly without CUPS
-            async def _run_direct_raw(path: Path) -> None:
-                async def file_iter():
-                    with path.open("rb") as f:
-                        while True:
-                            buf = f.read(SETTINGS.chunk_size)
-                            if not buf:
-                                break
-                            yield buf
-
-                try:
-                    await HUB.stream_raw_bytes("device1", job_id, file_iter())
-                except Exception as exc:
-                    logger.exception("direct_raw job %s failed: %s", job_id, exc)
-                    HUB.update_job(job_id, status="error", detail=str(exc))
-                finally:
-                    try:
-                        if path.exists():
-                            path.unlink()
-                    except OSError:
-                        pass
-
-            asyncio.create_task(_run_direct_raw(temp_path))
-            background_owns_temp = True
-        else:
-            async def _run_cups_pipeline(src_path: Path) -> None:
-                conv_pdf: Optional[Path] = None
-                try:
-                    print_path = src_path
-                    if ext in (".jpg", ".png"):
-                        HUB.update_job(job_id, detail="Optimizing image for 600 DPI")
-                        await asyncio.to_thread(optimize_image_for_print, src_path, page_size)
-                    elif ext in OFFICE_TO_PDF_EXTENSIONS:
-                        HUB.update_job(job_id, detail="Converting document to PDF")
-                        conv_pdf = await asyncio.to_thread(convert_office_doc_to_pdf, src_path, SETTINGS.upload_dir)
-                        print_path = conv_pdf
-                    HUB.update_job(job_id, detail="Spooling to CUPS")
-                    cups_job_id = await asyncio.to_thread(
-                        submit_cups_job,
-                        SETTINGS.cups_printer_name,
-                        print_path,
-                        orig_name,
-                        job_id,
-                        page_size,
-                        media_type,
-                        color_mode,
-                        copies,
-                        page_set,
-                        page_ranges,
-                        output_order,
-                        fit_to_page,
-                    )
-                    HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
-                except Exception as exc:
-                    logger.exception("CUPS job %s failed: %s", job_id, exc)
-                    HUB.update_job(job_id, status="error", detail=str(exc))
-                finally:
-                    for leftover in (src_path, conv_pdf):
-                        if leftover and leftover.exists():
-                            try:
-                                leftover.unlink()
-                            except OSError:
-                                pass
-
-            asyncio.create_task(_run_cups_pipeline(temp_path))
-            background_owns_temp = True
+        background_owns_temp = True
 
         return JSONResponse({"ok": True, "job": rec.to_dict()})
     except HTTPException:
@@ -502,6 +628,60 @@ async def api_print(
                 temp_path.unlink()
             except OSError:
                 pass
+
+
+@app.post("/api/print/cached")
+async def api_print_cached(
+    request: Request,
+    payload: CachedPrintRequest,
+    _user: str = Depends(require_auth),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"upload:{client_ip}", SETTINGS.rate_limit_uploads_per_min)
+    _cleanup_stale_uploads(SETTINGS.upload_dir_ttl_seconds)
+
+    cached = _get_cached_doc(payload.doc_id)
+    try:
+        (
+            page_size,
+            media_type,
+            color_mode,
+            copies,
+            page_set,
+            page_ranges,
+            output_order,
+            fit_to_page,
+        ) = validate_print_options(
+            payload.page_size,
+            payload.media_type,
+            payload.color_mode,
+            payload.copies,
+            payload.page_set,
+            payload.page_ranges,
+            payload.output_order,
+            payload.fit_to_page,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = f"job-{uuid.uuid4().hex[:10]}"
+    rec = _launch_print_job(
+        job_id=job_id,
+        orig_name=cached.filename,
+        ext=cached.ext,
+        src_path=cached.path,
+        page_size=page_size,
+        media_type=media_type,
+        color_mode=color_mode,
+        copies=copies,
+        page_set=page_set,
+        page_ranges=page_ranges,
+        output_order=output_order,
+        fit_to_page=fit_to_page,
+        cached_doc_id=cached.doc_id,
+        is_cached_source=True,
+    )
+    return JSONResponse({"ok": True, "job": rec.to_dict(), "reused_cache": True})
 
 
 @app.websocket("/ws/device")

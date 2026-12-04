@@ -744,4 +744,126 @@ def test_office_document_validation_and_conversion(bridge_server, tmp_path, monk
     assert converted.read_bytes().startswith(b"%PDF-")
 
 
+def test_post_job_done_completes_without_idle_hang_and_cached_reprint(bridge_server):
+    import httpx
+
+    async def run_flow():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "device1",
+                        "token": "dev-secret-123",
+                        "fw_version": "1.1.4-shrike-fi",
+                    }
+                )
+            )
+            hello_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            assert hello_ack["type"] == "hello_ack"
+            await ws.send(json.dumps({"type": "status", "printer_connected": True, "usb_vid_pid": "04a9:18f5"}))
+
+            async with httpx.AsyncClient(
+                base_url=bridge_server["base_url"],
+                headers={"Authorization": "Bearer api-bearer-xyz"},
+            ) as client:
+                payload_bytes = b"%PDF-1.4\n%Mock two-pass payload\n%%EOF\n"
+                r1 = await client.post(
+                    "/api/print",
+                    files={"file": ("notes.pdf", payload_bytes, "application/pdf")},
+                    data={"page_size": "A4", "page_set": "odd"},
+                )
+                assert r1.status_code == 200
+                j1 = r1.json()["job"]
+                doc_id = j1["cached_doc_id"]
+                assert doc_id.startswith("doc-")
+
+                # Stream Pass 1 and emit IVEC processing status WITHOUT ever emitting idle
+                saw_bytes = bytearray()
+                seq = 0
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    if isinstance(msg, bytes):
+                        saw_bytes.extend(msg)
+                        await ws.send(
+                            b"<ivec:status><ivec:state>processing</ivec:state></ivec:status>"
+                        )
+                        await ws.send(json.dumps({"type": "ack", "job_id": j1["job_id"], "seq": seq}))
+                        seq += 1
+                    else:
+                        ctrl = json.loads(msg)
+                        if ctrl["type"] == "job_end" and ctrl["job_id"] == j1["job_id"]:
+                            await ws.send(
+                                json.dumps(
+                                    {"type": "job_done", "job_id": j1["job_id"], "total_bytes": len(saw_bytes)}
+                                )
+                            )
+                            break
+
+                # Must settle to 'done' quickly (< 4s), never hanging 180s
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 4.5:
+                    st = await client.get("/api/status")
+                    rec1 = next(j for j in st.json()["jobs"] if j["job_id"] == j1["job_id"])
+                    if rec1["status"] == "done":
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError(f"Pass 1 failed to settle cleanly: {rec1}")
+                assert bytes(saw_bytes) == payload_bytes
+
+                # Pass 2 reuses cached_doc_id with zero upload
+                r2 = await client.post(
+                    "/api/print/cached",
+                    json={"doc_id": doc_id, "page_size": "A4", "page_set": "even"},
+                )
+                assert r2.status_code == 200
+                body2 = r2.json()
+                assert body2["reused_cache"] is True
+                j2_id = body2["job"]["job_id"]
+
+                saw_bytes2 = bytearray()
+                seq2 = 0
+                while True:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    if isinstance(msg, bytes):
+                        saw_bytes2.extend(msg)
+                        await ws.send(json.dumps({"type": "ack", "job_id": j2_id, "seq": seq2}))
+                        seq2 += 1
+                    else:
+                        ctrl = json.loads(msg)
+                        if ctrl["type"] == "job_end" and ctrl["job_id"] == j2_id:
+                            await ws.send(
+                                json.dumps(
+                                    {"type": "job_done", "job_id": j2_id, "total_bytes": len(saw_bytes2)}
+                                )
+                            )
+                            break
+
+                assert bytes(saw_bytes2) == payload_bytes
+
+                # Wait briefly for Pass 2 done status, then clear finished jobs
+                t1 = time.monotonic()
+                while time.monotonic() - t1 < 3.0:
+                    st2 = await client.get("/api/status")
+                    rec2 = next(j for j in st2.json()["jobs"] if j["job_id"] == j2_id)
+                    if rec2["status"] == "done":
+                        break
+                    await asyncio.sleep(0.05)
+
+                clr = await client.post("/api/jobs/clear")
+                assert clr.status_code == 200
+                assert clr.json()["removed"] >= 2
+                assert clr.json()["jobs"] == []
+
+                # Missing or malformed cached doc_id returns 404 / 400
+                bad_fmt = await client.post("/api/print/cached", json={"doc_id": "../evil"})
+                assert bad_fmt.status_code == 400
+                missing = await client.post("/api/print/cached", json={"doc_id": "doc-doesNotExist123"})
+                assert missing.status_code == 404
+
+    asyncio.run(run_flow())
+
+
+
 
