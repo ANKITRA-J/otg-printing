@@ -865,5 +865,166 @@ def test_post_job_done_completes_without_idle_hang_and_cached_reprint(bridge_ser
     asyncio.run(run_flow())
 
 
+def test_zlib_compressed_ws_streaming_lossless(bridge_server, tmp_path):
+    import zlib
+
+    # Build a 256 KB semi-repetitive payload resembling PWG scanline bursts + noise
+    pattern_page = (b"\xff" * 400 + b"\x00\x80\x40\x20" * 20) * 500
+    payload = pattern_page + os.urandom(8192) + pattern_page[:32768]
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    sample_file = tmp_path / "pwg_like.bin"
+    sample_file.write_bytes(payload)
+
+    async def run_zlib_test():
+        async with websockets.connect(bridge_server["ws_url"]) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "device1",
+                        "token": "dev-secret-123",
+                        "fw_version": "1.2.0-shrike-fi",
+                        "zlib": True,
+                    }
+                )
+            )
+            hello_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            assert hello_ack == {"type": "hello_ack", "device_id": "device1"}
+            await ws.send(json.dumps({"type": "status", "printer_connected": True, "usb_vid_pid": "04a9:18f5"}))
+
+            env = os.environ.copy()
+            env["BRIDGE_SOCKET_PATH"] = str(bridge_server["sock_path"])
+            env["DEVICE_URI"] = "esp32bridge://device1"
+            proc = await asyncio.create_subprocess_exec(
+                str(BACKEND_BIN),
+                "201",
+                "aayush",
+                "bw_doc.ivec",
+                "1",
+                "PageSize=A4",
+                str(sample_file),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            inflator = zlib.decompressobj()
+            wire_bytes = 0
+            out_buf = bytearray()
+            seq = 0
+            active_job = None
+            while True:
+                msg = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(msg, bytes):
+                    assert active_job is not None
+                    wire_bytes += len(msg)
+                    out_buf.extend(inflator.decompress(msg))
+                    await ws.send(json.dumps({"type": "ack", "job_id": active_job, "seq": seq}))
+                    seq += 1
+                else:
+                    ctrl = json.loads(msg)
+                    if ctrl["type"] == "job_start":
+                        active_job = ctrl["job_id"]
+                        assert ctrl.get("encoding") == "zlib"
+                    elif ctrl["type"] == "job_end":
+                        out_buf.extend(inflator.flush())
+                        await ws.send(
+                            json.dumps({"type": "job_done", "job_id": active_job, "total_bytes": len(out_buf)})
+                        )
+                        break
+
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            assert proc.returncode == 0, stderr.decode()
+            assert wire_bytes < len(payload) // 2
+            assert hashlib.sha256(out_buf).hexdigest() == expected_sha
+
+    asyncio.run(run_zlib_test())
+
+
+def test_pwg_page_splitter_and_direct_bw_ivec_wrapper(tmp_path, monkeypatch):
+    import struct
+    import server.cups_client as cups_mod
+
+    def _make_pwg_page(width: int, height: int, fill_byte: int, mixed: bool = False) -> bytes:
+        hdr = bytearray(1796)
+        hdr[:9] = b"PwgRaster"
+        struct.pack_into(">IIIIIII", hdr, 372, width, height, 0, 8, 8, width, 0)
+        struct.pack_into(">I", hdr, 400, 18)  # CUPS_CSPACE_SW
+        body = bytearray()
+        if not mixed:
+            # 1 repeat line-pair encoding fill_byte repeated width times
+            row_pkt = bytes([width - 1, fill_byte])
+            body.append(height - 1)  # repeat = height rows
+            body.extend(row_pkt)
+        else:
+            # Test literal run (>=128) + RLE run across rows
+            for _ in range(height):
+                body.append(0)  # repeat = 1
+                lit = bytes([i & 0xFF for i in range(width)])
+                body.append((257 - width) & 0xFF)
+                body.extend(lit)
+        return bytes(hdr) + bytes(body)
+
+    p1 = _make_pwg_page(40, 10, 0xFF, mixed=False)
+    p2 = _make_pwg_page(24, 3, 0x00, mixed=True)
+    multi = tmp_path / "multi.pwg"
+    multi.write_bytes(b"RaS2" + p1 + p2)
+
+    ranges = cups_mod.split_pwg_page_ranges(multi)
+    assert len(ranges) == 2
+    raw = multi.read_bytes()
+    assert raw[ranges[0][0] : ranges[0][1]] == p1
+    assert raw[ranges[1][0] : ranges[1][1]] == p2
+
+    # Mock pdftopdf + gs + PPD presence to verify Canon IVEC XML wrapping & multi-page flags
+    fake_pdf = tmp_path / "doc.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    out_ivec = tmp_path / "doc.ivec"
+
+    orig_is_file = Path.is_file
+
+    def fake_is_file(self_p):
+        if str(self_p) in ("/usr/lib/cups/filter/pdftopdf", "/etc/cups/ppd/G2770.ppd"):
+            return True
+        return orig_is_file(self_p)
+
+    def fake_run(cmd, stdout=None, **_kwargs):
+        exe = os.path.basename(cmd[0])
+        if exe == "pdftopdf" and stdout is not None:
+            stdout.write(b"%PDF-filtered")
+            return subprocess.CompletedProcess(cmd, 0)
+        if exe == "gs":
+            out_arg = next(a for a in cmd if a.startswith("-sOutputFile="))
+            out_path = Path(out_arg.split("=", 1)[1])
+            out_path.write_bytes(b"RaS2" + p1 + p2)
+            return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    monkeypatch.setattr(cups_mod.shutil, "which", lambda n: "/usr/bin/gs" if n == "gs" else None)
+    monkeypatch.setattr(cups_mod.subprocess, "run", fake_run)
+
+    ok = cups_mod.render_direct_bw_pwg_ivec(
+        pdf_path=fake_pdf,
+        out_ivec_path=out_ivec,
+        job_title="UnitTest",
+        page_size="A4",
+        media_type="plain",
+        copies=1,
+        page_set="all",
+        output_order="normal",
+        fit_to_page=True,
+    )
+    assert ok is True
+    ivec_bytes = out_ivec.read_bytes()
+    assert b"<ivec:printcolormode>monochrome</ivec:printcolormode>" in ivec_bytes
+    assert b"<vcn:nextpage>ON</vcn:nextpage>" in ivec_bytes
+    assert b"<vcn:nextpage>OFF</vcn:nextpage>" in ivec_bytes
+    assert b"<ivec:datasize>" + str(4 + len(p1)).encode() in ivec_bytes
+    assert b"<ivec:datasize>" + str(4 + len(p2)).encode() in ivec_bytes
+    assert b"<ivec:operation>EndJob</ivec:operation>" in ivec_bytes
+
+
+
 
 

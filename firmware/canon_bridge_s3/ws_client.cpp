@@ -265,6 +265,21 @@ bool BridgeWsClient::sendFrame(uint8_t opcode, const uint8_t *data, size_t len) 
     memcpy(header + hLen, mask, 4);
     hLen += 4;
 
+    if (len <= 112) {
+        uint8_t smallFrame[128];
+        memcpy(smallFrame, header, hLen);
+        if (len > 0 && data != nullptr) {
+            for (size_t i = 0; i < len; i++) {
+                smallFrame[hLen + i] = data[i] ^ mask[i & 3];
+            }
+        }
+        if (!writeAll(smallFrame, hLen + len)) {
+            _connected = false;
+            return false;
+        }
+        return true;
+    }
+
     if (!writeAll(header, hLen)) {
         _connected = false;
         return false;

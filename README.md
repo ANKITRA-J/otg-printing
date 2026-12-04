@@ -22,7 +22,7 @@ Turn a **USB-only printer** into a full standalone **wireless + mobile printer**
 ### Three Printing Modes in One Repo
 1. **Phone → Shrike-Fi (ESP32-S3) Over Home Wi-Fi (`firmware/`, `android/`):** Plug the ESP32-S3 into your USB-only printer once (with 5V VBUS via powered USB hub). Any Android phone on the same Wi-Fi discovers `canon-g2770.local` / `:9101` automatically, renders PDFs & photos on-device to `600 DPI` `PWG-Raster` + IVEC XML, and streams straight over TCP `:9102`.
 2. **Phone → Printer Direct Over USB-C OTG (`android/`):** Plug a Type-C Android phone straight into the printer with a USB-C to USB-B cable or OTG adapter — zero Wi-Fi or router required.
-3. **Docker / Linux CUPS + Web UI + Cloud Portal (`server/`, `cups-backend/`, `web-netlify/`):** Optional Docker CUPS queue (`cnijfilter2` + headless LibreOffice `.docx`/`.doc`/`.odt`/`.rtf`/`.txt` -> PDF conversion), IPP/AirPrint queue (`:631`), WebSocket device bridge (`ws://` / `wss://`), and an optional static Netlify + Serverless Function web UI (`web-netlify/`) protected by a server-verified `HttpOnly` password session with direct signed-ticket uploads up to `25 MB`.
+3. **Docker / Linux CUPS + Cloud Relay + Optional Password-Gated Web Portal (`server/`, `cups-backend/`, `web-netlify/`):** Optional Docker CUPS queue (`cnijfilter2` + direct lossless `600 DPI` 8-bit grayscale PWG-Raster + headless LibreOffice `.docx`/`.doc`/`.odt`/`.rtf`/`.txt` -> PDF conversion), IPP/AirPrint queue (`:631`), `zlib`-compressed WebSocket device bridge (`ws://` / `wss://`), and an optional static Netlify + Serverless Function web UI (`web-netlify/`) protected by a server-verified `HttpOnly` password session with direct single-use HMAC upload tickets up to `25 MB` and cached zero-reupload Pass 2 duplex reuse.
 
 ---
 
@@ -68,12 +68,13 @@ Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
 - **`J1` (`POWER`, USB-C native ESP32-S3 `GPIO19=D-`, `GPIO20=D+`):** Plug the Canon G2770 here (`usb_printer_host` claims `Class 7/1/2` Canon IVEC bidir by priority, falling back to `7/1/4` IPP).
 - **VBUS & Powered Hub Note (`D3` Schottky diode on `J1`):** `J1`'s `VBUS` pin has diode `D3` (`B5817WS-TP`) pointing *into* the board's `VDD_5V` rail, and `CC1`/`CC2` have `5.1 kΩ` (`Rd`) sink resistors. Powering Shrike-Fi from `UART` (`J2`) cannot push `5V` out of `J1`, and Canon G2770 (`04a9:18f5`) ignores USB until `5V` `VBUS` is present.
   - **Recommended hardware setup:** Wall 5V charger → **Powered USB 2.0 Hub** (`5V IN`), Shrike-Fi `J1` (`POWER`) → Hub upstream port (via OTG adapter/cable), Canon G2770 → Hub downstream port. Avoid unpowered passive adapters and USB-C laptop PD docks.
-- **Direct Wi-Fi Endpoints (`FW 1.1.4-shrike-fi`):**
+- **Direct Wi-Fi & Cloud Relay Endpoints (`FW 1.2.0-shrike-fi`):**
   - HTTP discovery & status: `GET http://<ip>:9101/healthz`, `POST http://<ip>:9101/api/reset`
   - Framed raw USB stream: `TCP <ip>:9102` (zero-copy DMA into USB `Bulk OUT` + `Bulk IN` feedback)
+  - Cloud WebSocket relay (`wss://.../ws/device`): negotiates lossless `zlib` compression (`hello.zlib = true`), inflates frames in hardware via ESP32-S3 ROM `miniz` (`tinfl_decompress`, `32 KB` wrapping ring dictionary + Adler-32 verification), and coalesces full `16 KB` USB DMA transfers — compressing `12.5 MB` of 600 DPI 8-bit grayscale raster down to **`~1.44 MB` (`~8.7x` smaller)** so Cloud WAN prints sustain full printer speed despite ESP32's `5,760`-byte lwIP `TCP_WND` limit.
   - mDNS service: `canon-g2770.local` / `_canonbridge._tcp` (`port 9101`)
-  - Serial CLI: `server off` keeps Direct Phone → Wi-Fi mode enabled without legacy outbound `ws://` retries.
-  - `1.1.4-shrike-fi` enables LwIP TCP keepalives (`10s / 5s × 3`), fixes disconnect detection during USB drain states, drains stale `Bulk IN` bytes and refreshes `GET_PORT_STATUS` on session start/end/reset, and keeps `1.1.3` auto `SOFT_RESET` recovery + `1.1.2` 6-slot USB OUT batching + `1.1.1` Arduino-ESP32 `3.3.12` USB Host enumeration (`enumFilterCallback`).
+  - Serial CLI: `server off` keeps Direct Phone → Wi-Fi mode enabled, or `server wss://<domain>/ws/device` + `tls verify` connects to the Cloud Relay.
+  - `1.2.0-shrike-fi` adds lossless ROM `tinfl` `zlib` stream inflation, coalesced 16 KB USB OUT DMA writes, single-frame ACK TLS writes (`ws_client`), and keepalive pings during slow USB backpressure waits, alongside `1.1.4` LwIP TCP keepalives (`10s / 5s × 3`), `Bulk IN` drain cleanup, `1.1.3` auto `SOFT_RESET` recovery, `1.1.2` 6-slot USB OUT batching, and `1.1.1` USB Host enumeration (`enumFilterCallback`).
 - **Status LED (`GPIO21`, blue LED `D13`):**
   - Fast blink (`180 ms`): connecting Wi-Fi
   - Medium blink (`450 ms`): Wi-Fi connected, waiting for Canon G2770 on `POWER` (`J1`)
@@ -81,7 +82,7 @@ Verified against Vicharak's official `shrike-fi_schematics.pdf` (v1_r0.3):
   - **Solid ON:** Wi-Fi connected AND Canon G2770 detected & ready
   - Rapid flicker (`80 ms`): printing active job
 
-## 2. One-Command Flash & Wi-Fi Setup (Prebuilt `1.1.4-shrike-fi`)
+## 2. One-Command Flash & Wi-Fi Setup (Prebuilt `1.2.0-shrike-fi`)
 
 No Arduino IDE or compiling required — ready-to-flash binaries live in [`firmware/prebuilt/`](firmware/prebuilt/). Plug Mac/PC into Shrike-Fi **`J2` (`UART`)** and run:
 
@@ -153,23 +154,28 @@ Terminal 2 — connect the simulated ESP32-S3 + virtual G2770:
 .venv/bin/python tools/sim_esp32.py --url ws://127.0.0.1:8080/ws/device --token change-me-device-token
 ```
 
-## 4. Deploy to Cloud Linux VPS (Transfer Without Code Changes)
+## 4. Deploy to Cloud Linux VPS + Netlify Web Portal (`server/`, `web-netlify/`)
 
-1. Copy this repo to any Debian/Ubuntu VPS (`arm64` like Oracle Cloud Free ARM, or `x86_64`).
-2. Point your DNS `A` record (`print.yourdomain.com`) to the VPS IP and open ports `80` and `443`.
+1. Copy this repo to any Debian/Ubuntu VPS (`arm64` like Oracle Cloud Always-Free ARM, or `x86_64` like `VM.Standard.E2.1.Micro` with a `2 GB` swapfile for LibreOffice/Ghostscript).
+2. Point your DNS `A` record (`print.yourdomain.com`, or `<prefix>.<ip>.sslip.io` for zero-cost TLS) to the VPS IP and open ports `80` and `443`.
 3. Update `.env`:
    - `HTTPS_COOKIES=true`
    - `BRIDGE_DOMAIN=print.yourdomain.com`
-   - Strong `WEB_PASSWORD`, `SESSION_SECRET`, and `DEVICE_TOKENS`
+   - Strong `WEB_PASSWORD`, `API_BEARER_TOKEN`, `SESSION_SECRET`, `DEVICE_TOKENS`, and `CORS_ALLOW_ORIGINS=https://your-portal.netlify.app`
 4. Start with automatic HTTPS (`Caddy`):
    ```sh
    docker compose --profile cloud up -d --build
    ```
-5. Point the Shrike-Fi over `J2` Serial CLI:
+5. Point Shrike-Fi over `J2` Serial CLI:
    ```text
    server wss://print.yourdomain.com/ws/device
    tls verify
    ```
+6. **Optional Serverless Web Portal (`web-netlify/`):** Deploy `web-netlify/` to Netlify (free tier) with secret environment variables `PORTAL_PASSWORD`, `PORTAL_COOKIE_SECRET`, `RELAY_URL`, and `RELAY_API_TOKEN` so your password never appears in browser DevTools or Git.
+   - **Small uploads (`<= 4 MB`):** Proxied server-to-server through Netlify Functions using `RELAY_API_TOKEN`.
+   - **Large PDF/DOCX/photo batches (`> 4 MB`, up to `25 MB`):** Browser requests a short-lived HMAC ticket from `/api/upload-ticket` and POSTs directly to your HTTPS relay, bypassing Netlify's `6 MB` proxy body limit.
+   - **Client previews & zero-reupload Pass 2:** Renders PDFs (`pdfjs-dist`), photos, multi-image combined PDFs (`pdf-lib`), and DOCX (`jszip`) client-side before printing, and caches converted PDFs on the relay (`cached_doc_id`, `POST /api/print/cached`) so Pass 2 starts immediately with zero re-upload or second LibreOffice conversion.
+   - **Fast 600 DPI 8-bit Grayscale + `zlib` Acceleration:** Non-borderless B&W PDF/DOCX jobs bypass Canon's 24-bit `rastertocanonij` path (`pdftopdf | gs -sDEVICE=pwgraster -r600x600 -dcupsColorSpace=18` wrapped into Canon IVEC XML and spooled with `lp -o raw`), then `BridgeHub` compresses streams via `zlib` (`level 3`) for `1.2.0-shrike-fi` devices.
 
 ## 5. Print Naturally From Mac, Windows, or Phone (IPP / AirPrint)
 

@@ -31,7 +31,9 @@ from .cups_client import (
     cancel_cups_job,
     convert_office_doc_to_pdf,
     optimize_image_for_print,
+    render_direct_bw_pwg_ivec,
     submit_cups_job,
+    submit_cups_raw_job,
     validate_print_options,
 )
 
@@ -438,6 +440,7 @@ def _launch_print_job(
     else:
         async def _run_cups_pipeline(path: Path) -> None:
             conv_pdf: Optional[Path] = None
+            raw_ivec: Optional[Path] = None
             try:
                 print_path = path
                 if not is_cached_source:
@@ -450,28 +453,58 @@ def _launch_print_job(
                         print_path = conv_pdf
                     if cached_doc_id:
                         await asyncio.to_thread(_store_cached_doc, cached_doc_id, print_path, orig_name)
-                HUB.update_job(job_id, detail="Spooling to CUPS")
-                cups_job_id = await asyncio.to_thread(
-                    submit_cups_job,
-                    SETTINGS.cups_printer_name,
-                    print_path,
-                    orig_name,
-                    job_id,
-                    page_size,
-                    media_type,
-                    color_mode,
-                    copies,
-                    page_set,
-                    page_ranges,
-                    output_order,
-                    fit_to_page,
-                )
+
+                used_direct_bw = False
+                if print_path.suffix.lower() == ".pdf" and color_mode == "bw":
+                    candidate_ivec = SETTINGS.upload_dir / f"{job_id}.ivec"
+                    HUB.update_job(job_id, detail="Rendering 8-bit 600 DPI grayscale PWG")
+                    if await asyncio.to_thread(
+                        render_direct_bw_pwg_ivec,
+                        print_path,
+                        candidate_ivec,
+                        orig_name,
+                        page_size,
+                        media_type,
+                        copies,
+                        page_set,
+                        page_ranges,
+                        output_order,
+                        fit_to_page,
+                    ):
+                        raw_ivec = candidate_ivec
+                        HUB.update_job(job_id, detail="Spooling raw 600 DPI stream to CUPS")
+                        cups_job_id = await asyncio.to_thread(
+                            submit_cups_raw_job,
+                            SETTINGS.cups_printer_name,
+                            raw_ivec,
+                            orig_name,
+                            job_id,
+                        )
+                        used_direct_bw = True
+
+                if not used_direct_bw:
+                    HUB.update_job(job_id, detail="Spooling to CUPS")
+                    cups_job_id = await asyncio.to_thread(
+                        submit_cups_job,
+                        SETTINGS.cups_printer_name,
+                        print_path,
+                        orig_name,
+                        job_id,
+                        page_size,
+                        media_type,
+                        color_mode,
+                        copies,
+                        page_set,
+                        page_ranges,
+                        output_order,
+                        fit_to_page,
+                    )
                 HUB.update_job(job_id, cups_job_id=cups_job_id, detail=f"Queued in CUPS ({cups_job_id})")
             except Exception as exc:
                 logger.exception("CUPS job %s failed: %s", job_id, exc)
                 HUB.update_job(job_id, status="error", detail=str(exc))
             finally:
-                leftovers = (conv_pdf,) if is_cached_source else (path, conv_pdf)
+                leftovers = (conv_pdf, raw_ivec) if is_cached_source else (path, conv_pdf, raw_ivec)
                 for leftover in leftovers:
                     if leftover and leftover.exists():
                         try:

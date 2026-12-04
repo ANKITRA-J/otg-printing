@@ -8,7 +8,7 @@
 #define DEFAULT_DEVICE_TOKEN    "change-me-device-token"
 #define DEFAULT_TLS_INSECURE    false
 
-#define BRIDGE_FW_VERSION       "1.1.4-shrike-fi"
+#define BRIDGE_FW_VERSION       "1.2.0-shrike-fi"
 
 // Vicharak Shrike-Fi hardware pins (verified from shrike-fi_schematics.pdf v1_r0.3)
 // Native USB: GPIO19 (D-), GPIO20 (D+) -> USB-C J1 (POWER)

@@ -9,6 +9,7 @@ inline String buildHelloJson(const String &deviceId, const String &token, const 
     doc["device_id"] = deviceId;
     doc["token"] = token;
     doc["fw_version"] = fwVersion;
+    doc["zlib"] = true;
     String out;
     serializeJson(doc, out);
     return out;

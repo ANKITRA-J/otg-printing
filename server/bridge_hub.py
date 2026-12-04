@@ -10,6 +10,7 @@ import struct
 import time
 from typing import Any, Deque, Dict, List, Optional
 import uuid
+import zlib
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -98,10 +99,11 @@ class ActiveStream:
 
 
 class DeviceSession:
-    def __init__(self, device_id: str, websocket: WebSocket, fw_version: str) -> None:
+    def __init__(self, device_id: str, websocket: WebSocket, fw_version: str, supports_zlib: bool = False) -> None:
         self.device_id = device_id
         self.websocket = websocket
         self.fw_version = fw_version
+        self.supports_zlib = supports_zlib
         self.connected_at = time.time()
         self.last_seen = time.time()
         self.printer_connected = False
@@ -139,6 +141,7 @@ class DeviceSession:
             "usb_debug": self.usb_debug,
             "printer_state": self.printer_state,
             "busy": self.active_stream is not None,
+            "supports_zlib": self.supports_zlib,
             "last_seen": self.last_seen,
         }
 
@@ -241,6 +244,7 @@ class BridgeHub:
             device_id = str(hello.get("device_id", "")).strip()
             token = str(hello.get("token", ""))
             fw_version = str(hello.get("fw_version", ""))
+            supports_zlib = bool(hello.get("zlib", False))
             expected = self.device_tokens.get(device_id)
             if not expected or not hmac.compare_digest(token, expected):
                 logger.warning("Rejected device auth for device_id=%s", device_id)
@@ -260,7 +264,12 @@ class BridgeHub:
                 except Exception:
                     pass
 
-            session = DeviceSession(device_id=device_id, websocket=websocket, fw_version=fw_version)
+            session = DeviceSession(
+                device_id=device_id,
+                websocket=websocket,
+                fw_version=fw_version,
+                supports_zlib=supports_zlib,
+            )
             self.sessions[device_id] = session
             await session.send_json(msg_hello_ack(device_id))
             logger.info("Device %s connected (fw=%s)", device_id, fw_version)
@@ -471,30 +480,63 @@ class BridgeHub:
         async with sess.stream_lock:
             stream = ActiveStream(job_id=job_id)
             sess.active_stream = stream
-            self.update_job(job_id, status="printing", detail="Streaming to printer")
+            use_zlib = sess.supports_zlib
+            raw_bytes_total = 0
+            detail_msg = "Streaming compressed to printer" if use_zlib else "Streaming to printer"
+            self.update_job(job_id, status="printing", detail=detail_msg)
             try:
-                await sess.send_json(msg_job_start(job_id, seq_start=0))
+                await sess.send_json(msg_job_start(job_id, seq_start=0, encoding="zlib" if use_zlib else "raw"))
 
-                async for raw_block in chunk_iter:
+                async def _send_flow_piece(piece: bytes) -> None:
+                    if stream.error_code:
+                        raise RuntimeError(f"{stream.error_code}: {stream.error_detail}")
+                    while (stream.next_seq - stream.highest_ack) > self.window_size:
+                        stream.ack_event.clear()
+                        if (stream.next_seq - stream.highest_ack) <= self.window_size:
+                            break
+                        await self._wait_with_keepalive(sess, stream.ack_event, stream)
+                    await sess.send_bytes(piece)
+                    stream.next_seq += 1
+                    stream.bytes_sent += len(piece)
+                    self.update_job(job_id, bytes_sent=stream.bytes_sent)
+
+                if use_zlib:
+                    comp = zlib.compressobj(level=3)
+                    pending = bytearray()
+                    async for raw_block in chunk_iter:
+                        if not raw_block:
+                            continue
+                        raw_bytes_total += len(raw_block)
+                        compressed = comp.compress(raw_block)
+                        if compressed:
+                            pending.extend(compressed)
+                        while len(pending) >= self.chunk_size:
+                            piece = bytes(pending[: self.chunk_size])
+                            del pending[: self.chunk_size]
+                            await _send_flow_piece(piece)
+                    tail = comp.flush(zlib.Z_FINISH)
+                    if tail:
+                        pending.extend(tail)
                     pos = 0
-                    while pos < len(raw_block):
-                        if stream.error_code:
-                            raise RuntimeError(f"{stream.error_code}: {stream.error_detail}")
-
-                        piece = raw_block[pos : pos + self.chunk_size]
-                        pos += len(piece)
-
-                        # Backpressure: wait until in-flight chunks < window_size
-                        while (stream.next_seq - stream.highest_ack) > self.window_size:
-                            stream.ack_event.clear()
-                            if (stream.next_seq - stream.highest_ack) <= self.window_size:
-                                break
-                            await self._wait_with_keepalive(sess, stream.ack_event, stream)
-
-                        await sess.send_bytes(piece)
-                        stream.next_seq += 1
-                        stream.bytes_sent += len(piece)
-                        self.update_job(job_id, bytes_sent=stream.bytes_sent)
+                    while pos < len(pending):
+                        await _send_flow_piece(bytes(pending[pos : pos + self.chunk_size]))
+                        pos += self.chunk_size
+                    if raw_bytes_total > 0 and stream.bytes_sent > 0:
+                        logger.info(
+                            "Job %s zlib stream: %d raw -> %d wire bytes (%.2fx)",
+                            job_id,
+                            raw_bytes_total,
+                            stream.bytes_sent,
+                            raw_bytes_total / stream.bytes_sent,
+                        )
+                else:
+                    async for raw_block in chunk_iter:
+                        raw_bytes_total += len(raw_block)
+                        pos = 0
+                        while pos < len(raw_block):
+                            piece = raw_block[pos : pos + self.chunk_size]
+                            pos += len(piece)
+                            await _send_flow_piece(piece)
 
                 # Wait for all sent chunks to be acknowledged before sending job_end
                 while stream.highest_ack < (stream.next_seq - 1):

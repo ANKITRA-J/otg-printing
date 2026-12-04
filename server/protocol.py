@@ -24,8 +24,11 @@ def msg_hello_ack(device_id: str) -> Dict[str, Any]:
     return {"type": "hello_ack", "device_id": device_id}
 
 
-def msg_job_start(job_id: str, seq_start: int = 0) -> Dict[str, Any]:
-    return {"type": "job_start", "job_id": job_id, "seq_start": seq_start}
+def msg_job_start(job_id: str, seq_start: int = 0, encoding: str = "raw") -> Dict[str, Any]:
+    msg: Dict[str, Any] = {"type": "job_start", "job_id": job_id, "seq_start": seq_start}
+    if encoding and encoding != "raw":
+        msg["encoding"] = encoding
+    return msg
 
 
 def msg_job_end(job_id: str) -> Dict[str, Any]:

@@ -20,7 +20,7 @@ usage() {
   cat <<'EOF'
 Usage: ./flash.sh [options]
 
-Flashes prebuilt Shrike-Fi ESP32-S3 firmware (1.1.4-shrike-fi) from
+Flashes prebuilt Shrike-Fi ESP32-S3 firmware (1.2.0-shrike-fi) from
 firmware/prebuilt/ with zero compiling, and optionally configures Wi-Fi +
 direct LAN mode over UART0 (J2 port).
 
@@ -254,7 +254,7 @@ if [[ "$WIFI_ONLY" -eq 0 ]]; then
   if "${ESPTOOL_CMD[@]}" version 2>/dev/null | grep -qE '^esptool v?5\.'; then
     WRITE_CMD="write-flash"
   fi
-  echo "Flashing prebuilt 1.1.4-shrike-fi firmware to $PORT..."
+  echo "Flashing prebuilt 1.2.0-shrike-fi firmware to $PORT..."
   "${ESPTOOL_CMD[@]}" \
     --chip esp32s3 \
     --port "$PORT" \

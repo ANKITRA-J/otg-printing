@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+import zlib
 import websockets
 
 DEFAULT_DEVICE_ID_STR = (
@@ -25,7 +26,8 @@ async def run_sim(url: str, device_id: str, token: str, out_dir: Path, once: boo
                     "type": "hello",
                     "device_id": device_id,
                     "token": token,
-                    "fw_version": "1.0.0-sim",
+                    "fw_version": "1.2.0-sim",
+                    "zlib": True,
                 }
             )
         )
@@ -47,13 +49,17 @@ async def run_sim(url: str, device_id: str, token: str, out_dir: Path, once: boo
         active_job = None
         seq = 0
         job_buf = bytearray()
+        inflator = None
 
         async for msg in ws:
             if isinstance(msg, bytes):
                 if not active_job:
                     await ws.send(json.dumps({"type": "error", "code": "no_active_job", "detail": "No job"}))
                     continue
-                job_buf.extend(msg)
+                if inflator is not None:
+                    job_buf.extend(inflator.decompress(msg))
+                else:
+                    job_buf.extend(msg)
                 ack_seq = seq
                 seq += 1
                 await ws.send(json.dumps({"type": "ack", "job_id": active_job, "seq": ack_seq}))
@@ -66,10 +72,14 @@ async def run_sim(url: str, device_id: str, token: str, out_dir: Path, once: boo
                     active_job = ctrl["job_id"]
                     seq = int(ctrl.get("seq_start", 0))
                     job_buf.clear()
-                    print(f"[SIM] job_start {active_job}")
+                    inflator = zlib.decompressobj() if ctrl.get("encoding") == "zlib" else None
+                    print(f"[SIM] job_start {active_job} enc={ctrl.get('encoding', 'raw')}")
                     await ws.send(IVEC_PRINTING)
                 elif mtype == "job_end":
                     jid = ctrl["job_id"]
+                    if inflator is not None:
+                        job_buf.extend(inflator.flush())
+                        inflator = None
                     digest = hashlib.sha256(job_buf).hexdigest()[:16]
                     out_file = out_dir / f"{jid}.bin"
                     out_file.write_bytes(job_buf)
