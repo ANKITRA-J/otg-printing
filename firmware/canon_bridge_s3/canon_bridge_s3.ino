@@ -57,17 +57,20 @@ String activeJobId;
 uint32_t nextQueueSeq = 0;
 uint32_t jobBytesReceived = 0;
 
-// ROM miniz lossless zlib streaming decompressor for compressed cloud print jobs
-tinfl_decompressor tinflState;
-uint8_t tinflDict[TINFL_LZ_DICT_SIZE];
-size_t tinflDictOfs = 0;
-uint8_t tinflInBuf[BRIDGE_MAX_CHUNK_BYTES];
-int tinflOutSlot = -1;
-uint8_t *tinflOutBuf = nullptr;
-size_t tinflOutCap = 0;
-size_t tinflOutPos = 0;
-uint32_t zlibUsbSeq = 0;
-bool tinflStreamDone = false;
+// Dynamically allocated ROM miniz lossless zlib decompressor context (active only during zlib jobs)
+struct ZlibContext {
+    tinfl_decompressor *state;
+    uint8_t *dict;
+    uint8_t *inBuf;
+    size_t dictOfs;
+    int outSlot;
+    uint8_t *outBuf;
+    size_t outCap;
+    size_t outPos;
+    uint32_t usbSeq;
+    bool streamDone;
+};
+ZlibContext *zlibCtx = nullptr;
 
 // Direct LAN Wi-Fi streaming job state (port 9102)
 bool lanServersStarted = false;
@@ -218,7 +221,10 @@ void loadConfig() {
 }
 
 void abortZlibOutSlot();
+void freeZlibContext();
+bool ensureZlibContext();
 bool flushZlibOutSlot();
+void clearActiveCloudJob();
 void relayPrinterResponses();
 
 void onPrinterStatusChange(bool connected, const String &vidPid, const String &ieee1284, void *ctx) {
@@ -228,11 +234,7 @@ void onPrinterStatusChange(bool connected, const String &vidPid, const String &i
     lastPortStatus = -1;
     pendingStatusUpdate = true;
     if (!connected && jobActive) {
-        abortZlibOutSlot();
-        jobActive = false;
-        jobEncodingZlib = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
     }
     if (!connected && lanJobActive) {
         lanUsbFailed = true;
@@ -241,13 +243,55 @@ void onPrinterStatusChange(bool connected, const String &vidPid, const String &i
 }
 
 void abortZlibOutSlot() {
-    if (tinflOutSlot >= 0) {
-        printerHost.abortOutSlot(tinflOutSlot);
-        tinflOutSlot = -1;
-        tinflOutBuf = nullptr;
-        tinflOutCap = 0;
-        tinflOutPos = 0;
+    if (!zlibCtx) return;
+    if (zlibCtx->outSlot >= 0) {
+        printerHost.abortOutSlot(zlibCtx->outSlot);
+        zlibCtx->outSlot = -1;
+        zlibCtx->outBuf = nullptr;
+        zlibCtx->outCap = 0;
+        zlibCtx->outPos = 0;
     }
+}
+
+void freeZlibContext() {
+    if (!zlibCtx) return;
+    abortZlibOutSlot();
+    free(zlibCtx->inBuf);
+    free(zlibCtx->dict);
+    free(zlibCtx->state);
+    free(zlibCtx);
+    zlibCtx = nullptr;
+}
+
+bool ensureZlibContext() {
+    freeZlibContext();
+    zlibCtx = static_cast<ZlibContext *>(calloc(1, sizeof(ZlibContext)));
+    if (!zlibCtx) {
+        Serial.printf("[ZLIB] Out of heap for ZlibContext (free=%lu max=%lu)\n",
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+        return false;
+    }
+    zlibCtx->outSlot = -1;
+    zlibCtx->state = static_cast<tinfl_decompressor *>(calloc(1, sizeof(tinfl_decompressor)));
+    zlibCtx->dict = static_cast<uint8_t *>(malloc(TINFL_LZ_DICT_SIZE));
+    zlibCtx->inBuf = static_cast<uint8_t *>(malloc(BRIDGE_MAX_CHUNK_BYTES));
+    if (!zlibCtx->state || !zlibCtx->dict || !zlibCtx->inBuf) {
+        Serial.printf("[ZLIB] Out of heap for inflate buffers (free=%lu max=%lu)\n",
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+        freeZlibContext();
+        return false;
+    }
+    tinfl_init(zlibCtx->state);
+    return true;
+}
+
+void clearActiveCloudJob() {
+    freeZlibContext();
+    jobActive = false;
+    jobEncodingZlib = false;
+    pendingJobEnd = false;
+    activeJobId = "";
+    printerHost.setBulkInActive(false);
 }
 
 void onBulkOutDone(uint32_t seq, uint32_t bytesSent, bool ok, const char *errDetail, void *ctx) {
@@ -265,11 +309,7 @@ void onBulkOutDone(uint32_t seq, uint32_t bytesSent, bool ok, const char *errDet
     if (!jobActive || !wsClient.isConnected()) return;
     if (!ok) {
         wsClient.sendText(buildErrorJson("usb_write_failed", errDetail ? errDetail : "USB Bulk OUT failed", activeJobId));
-        abortZlibOutSlot();
-        jobActive = false;
-        jobEncodingZlib = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
         return;
     }
     jobBytesReceived += bytesSent;
@@ -349,8 +389,10 @@ String buildHealthJson() {
         doc["port_error"] = false;
     }
     doc["job_active"] = (jobActive || lanJobActive);
+    doc["ws_connected"] = wsClient.isConnected();
     doc["uptime_ms"] = millis();
     doc["free_heap"] = ESP.getFreeHeap();
+    doc["max_alloc_heap"] = ESP.getMaxAllocHeap();
     if (lastLanErr.length() > 0) {
         doc["last_lan_err"] = lastLanErr;
     }
@@ -370,9 +412,7 @@ void startLanServersIfNeeded() {
         });
         lanHttpServer.on("/api/reset", HTTP_POST, []() {
             resetLanSession();
-            jobActive = false;
-            pendingJobEnd = false;
-            activeJobId = "";
+            clearActiveCloudJob();
             bool ok = printerHost.softReset();
             drainStaleBulkInRing();
             StaticJsonDocument<128> doc;
@@ -511,35 +551,32 @@ void handleControlJson(const char *jsonText, size_t len) {
             wsClient.sendText(buildErrorJson("printer_disconnected", "USB printer is not connected", jid));
             return;
         }
-        abortZlibOutSlot();
+        clearActiveCloudJob();
         activeJobId = String(jid);
         nextQueueSeq = doc["seq_start"] | 0;
         jobBytesReceived = 0;
         pendingJobEnd = false;
         jobEncodingZlib = (strcmp(enc, "zlib") == 0);
-        if (jobEncodingZlib) {
-            tinfl_init(&tinflState);
-            tinflDictOfs = 0;
-            zlibUsbSeq = 0;
-            tinflStreamDone = false;
+        if (jobEncodingZlib && !ensureZlibContext()) {
+            wsClient.sendText(buildErrorJson("out_of_memory", "Insufficient ESP32 heap for zlib print", activeJobId));
+            clearActiveCloudJob();
+            return;
         }
         jobActive = true;
         printerHost.setBulkInActive(true);
-        Serial.printf("[JOB] Started job=%s enc=%s\n", activeJobId.c_str(), jobEncodingZlib ? "zlib" : "raw");
+        Serial.printf("[JOB] Started job=%s enc=%s free_heap=%lu\n",
+                      activeJobId.c_str(), jobEncodingZlib ? "zlib" : "raw",
+                      (unsigned long)ESP.getFreeHeap());
         return;
     }
 
     if (strcmp(type, "job_end") == 0) {
         const char *jid = doc["job_id"] | "";
         if (jobActive && activeJobId == jid) {
-            if (jobEncodingZlib && tinflOutSlot >= 0) {
+            if (jobEncodingZlib && zlibCtx && zlibCtx->outSlot >= 0) {
                 if (!flushZlibOutSlot()) {
                     wsClient.sendText(buildErrorJson("usb_write_failed", "USB Bulk OUT final flush failed", activeJobId));
-                    abortZlibOutSlot();
-                    jobActive = false;
-                    jobEncodingZlib = false;
-                    pendingJobEnd = false;
-                    activeJobId = "";
+                    clearActiveCloudJob();
                     return;
                 }
             }
@@ -555,11 +592,7 @@ void handleControlJson(const char *jsonText, size_t len) {
             if (!ok) {
                 wsClient.sendText(buildErrorJson("soft_reset_failed", "Printer SOFT_RESET control transfer failed", activeJobId));
             }
-            abortZlibOutSlot();
-            jobActive = false;
-            jobEncodingZlib = false;
-            pendingJobEnd = false;
-            activeJobId = "";
+            clearActiveCloudJob();
         } else if (strcmp(action, "status") == 0) {
             sendCurrentStatus();
         }
@@ -570,11 +603,7 @@ void handleControlJson(const char *jsonText, size_t len) {
         const char *code = doc["code"] | "server_error";
         const char *detail = doc["detail"] | "";
         Serial.printf("[WS] Server error: %s (%s)\n", code, detail);
-        abortZlibOutSlot();
-        jobActive = false;
-        jobEncodingZlib = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
     }
 }
 
@@ -617,16 +646,12 @@ void handleZeroCopyBinarySlot(int binSlot, size_t len) {
     if (!printerHost.isConnected()) {
         printerHost.abortOutSlot(binSlot);
         wsClient.sendText(buildErrorJson("printer_disconnected", "Printer disconnected mid-job", activeJobId));
-        jobActive = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
         return;
     }
     if (!printerHost.submitOutSlot(binSlot, len, nextQueueSeq)) {
         wsClient.sendText(buildErrorJson("usb_write_failed", "USB Bulk OUT async submit failed", activeJobId));
-        jobActive = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
         return;
     }
     nextQueueSeq++;
@@ -634,12 +659,12 @@ void handleZeroCopyBinarySlot(int binSlot, size_t len) {
 
 uint8_t *allocZlibBinaryBuffer(size_t totalNeeded, int *slotOut, size_t *capOut, void *ctx) {
     (void)ctx;
-    if (totalNeeded > BRIDGE_MAX_CHUNK_BYTES) {
+    if (!zlibCtx || !zlibCtx->inBuf || totalNeeded > BRIDGE_MAX_CHUNK_BYTES) {
         return nullptr;
     }
     *slotOut = 0;
-    *capOut = sizeof(tinflInBuf);
-    return tinflInBuf;
+    *capOut = BRIDGE_MAX_CHUNK_BYTES;
+    return zlibCtx->inBuf;
 }
 
 bool acquireZlibOutSlotWithWait() {
@@ -647,13 +672,13 @@ bool acquireZlibOutSlotWithWait() {
     while (true) {
         printerHost.poll();
         relayPrinterResponses();
-        if (!jobActive || !printerHost.isConnected() || !wsClient.isConnected()) {
+        if (!zlibCtx || !jobActive || !printerHost.isConnected() || !wsClient.isConnected()) {
             return false;
         }
-        int slot = printerHost.acquireOutSlot(&tinflOutBuf, &tinflOutCap);
+        int slot = printerHost.acquireOutSlot(&zlibCtx->outBuf, &zlibCtx->outCap);
         if (slot >= 0) {
-            tinflOutSlot = slot;
-            tinflOutPos = 0;
+            zlibCtx->outSlot = slot;
+            zlibCtx->outPos = 0;
             return true;
         }
         uint32_t now = millis();
@@ -669,33 +694,34 @@ bool acquireZlibOutSlotWithWait() {
 }
 
 bool flushZlibOutSlot() {
-    if (tinflOutSlot < 0) return true;
-    if (tinflOutPos == 0) {
+    if (!zlibCtx || zlibCtx->outSlot < 0) return true;
+    if (zlibCtx->outPos == 0) {
         abortZlibOutSlot();
         return true;
     }
-    int slot = tinflOutSlot;
-    size_t len = tinflOutPos;
-    tinflOutSlot = -1;
-    tinflOutBuf = nullptr;
-    tinflOutCap = 0;
-    tinflOutPos = 0;
-    return printerHost.submitOutSlot(slot, len, zlibUsbSeq++);
+    int slot = zlibCtx->outSlot;
+    size_t len = zlibCtx->outPos;
+    zlibCtx->outSlot = -1;
+    zlibCtx->outBuf = nullptr;
+    zlibCtx->outCap = 0;
+    zlibCtx->outPos = 0;
+    return printerHost.submitOutSlot(slot, len, zlibCtx->usbSeq++);
 }
 
 bool pushZlibBytesToUsb(const uint8_t *src, size_t len) {
+    if (!zlibCtx) return false;
     size_t ofs = 0;
     while (ofs < len) {
-        if (tinflOutSlot < 0 && !acquireZlibOutSlotWithWait()) {
+        if (zlibCtx->outSlot < 0 && !acquireZlibOutSlotWithWait()) {
             return false;
         }
-        size_t space = tinflOutCap - tinflOutPos;
+        size_t space = zlibCtx->outCap - zlibCtx->outPos;
         size_t take = len - ofs;
         if (take > space) take = space;
-        memcpy(tinflOutBuf + tinflOutPos, src + ofs, take);
-        tinflOutPos += take;
+        memcpy(zlibCtx->outBuf + zlibCtx->outPos, src + ofs, take);
+        zlibCtx->outPos += take;
         ofs += take;
-        if (tinflOutPos == tinflOutCap && !flushZlibOutSlot()) {
+        if (zlibCtx->outPos == zlibCtx->outCap && !flushZlibOutSlot()) {
             return false;
         }
     }
@@ -707,62 +733,51 @@ void handleZlibBinaryChunk(size_t inLen) {
         wsClient.sendText(buildErrorJson("no_active_job", "Received binary chunk with no active job"));
         return;
     }
+    if (!zlibCtx) {
+        wsClient.sendText(buildErrorJson("inflate_failed", "Zlib context not initialized", activeJobId));
+        clearActiveCloudJob();
+        return;
+    }
     if (!printerHost.isConnected()) {
-        abortZlibOutSlot();
         wsClient.sendText(buildErrorJson("printer_disconnected", "Printer disconnected mid-job", activeJobId));
-        jobActive = false;
-        jobEncodingZlib = false;
-        pendingJobEnd = false;
-        activeJobId = "";
+        clearActiveCloudJob();
         return;
     }
 
     size_t inPos = 0;
-    while (!tinflStreamDone) {
+    while (!zlibCtx->streamDone) {
         size_t inAvail = inLen - inPos;
-        size_t outAvail = TINFL_LZ_DICT_SIZE - tinflDictOfs;
+        size_t outAvail = TINFL_LZ_DICT_SIZE - zlibCtx->dictOfs;
         uint32_t flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_HAS_MORE_INPUT;
         tinfl_status st = tinfl_decompress(
-            &tinflState,
-            tinflInBuf + inPos,
+            zlibCtx->state,
+            zlibCtx->inBuf + inPos,
             &inAvail,
-            tinflDict,
-            tinflDict + tinflDictOfs,
+            zlibCtx->dict,
+            zlibCtx->dict + zlibCtx->dictOfs,
             &outAvail,
             flags);
         inPos += inAvail;
         if (outAvail > 0) {
-            if (!pushZlibBytesToUsb(tinflDict + tinflDictOfs, outAvail)) {
-                abortZlibOutSlot();
+            if (!pushZlibBytesToUsb(zlibCtx->dict + zlibCtx->dictOfs, outAvail)) {
                 wsClient.sendText(buildErrorJson("usb_write_failed", "USB Bulk OUT failed during inflate", activeJobId));
-                jobActive = false;
-                jobEncodingZlib = false;
-                pendingJobEnd = false;
-                activeJobId = "";
+                clearActiveCloudJob();
                 return;
             }
-            tinflDictOfs = (tinflDictOfs + outAvail) & (TINFL_LZ_DICT_SIZE - 1);
+            zlibCtx->dictOfs = (zlibCtx->dictOfs + outAvail) & (TINFL_LZ_DICT_SIZE - 1);
         }
         if (st == TINFL_STATUS_DONE) {
-            tinflStreamDone = true;
+            zlibCtx->streamDone = true;
             if (!flushZlibOutSlot()) {
-                abortZlibOutSlot();
                 wsClient.sendText(buildErrorJson("usb_write_failed", "USB Bulk OUT flush failed", activeJobId));
-                jobActive = false;
-                jobEncodingZlib = false;
-                pendingJobEnd = false;
-                activeJobId = "";
+                clearActiveCloudJob();
                 return;
             }
             break;
         }
         if (st < 0) {
-            abortZlibOutSlot();
             wsClient.sendText(buildErrorJson("inflate_failed", "Compressed stream error", activeJobId));
-            jobActive = false;
-            jobEncodingZlib = false;
-            pendingJobEnd = false;
-            activeJobId = "";
+            clearActiveCloudJob();
             return;
         }
         if (st == TINFL_STATUS_NEEDS_MORE_INPUT || (inPos >= inLen && outAvail == 0)) {
@@ -1232,12 +1247,7 @@ void loop() {
                 printerHost.poll();  // Drain any completed URBs immediately
             } else if (ftype == BridgeWsClient::FRAME_CLOSED || ftype == BridgeWsClient::FRAME_ERROR) {
                 Serial.println("[WS] Disconnected by peer or error");
-                abortZlibOutSlot();
-                jobActive = false;
-                jobEncodingZlib = false;
-                pendingJobEnd = false;
-                activeJobId = "";
-                printerHost.setBulkInActive(false);
+                clearActiveCloudJob();
                 break;
             }
         }
@@ -1249,12 +1259,7 @@ void loop() {
         if (wsClient.isConnected()) {
             wsClient.sendText(buildJobDoneJson(activeJobId, jobBytesReceived));
         }
-        abortZlibOutSlot();
-        jobActive = false;
-        jobEncodingZlib = false;
-        pendingJobEnd = false;
-        activeJobId = "";
-        printerHost.setBulkInActive(false);
+        clearActiveCloudJob();
         didWork = true;
     }
 

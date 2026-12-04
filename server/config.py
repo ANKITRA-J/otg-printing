@@ -74,7 +74,7 @@ def load_settings() -> Settings:
         device_tokens=tokens,
         max_upload_bytes=int(os.environ.get("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024))),
         chunk_size=int(os.environ.get("BRIDGE_CHUNK_SIZE", "16384")),
-        window_size=int(os.environ.get("BRIDGE_WINDOW_SIZE", "6")),
+        window_size=int(os.environ.get("BRIDGE_WINDOW_SIZE", "4")),
         rate_limit_uploads_per_min=int(os.environ.get("RATE_LIMIT_UPLOADS_PER_MIN", "20")),
         rate_limit_login_per_min=int(os.environ.get("RATE_LIMIT_LOGIN_PER_MIN", "15")),
         cors_allow_origins=_parse_csv(os.environ.get("CORS_ALLOW_ORIGINS", "")),

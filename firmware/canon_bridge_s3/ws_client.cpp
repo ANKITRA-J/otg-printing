@@ -59,11 +59,13 @@ bool BridgeWsClient::connect(const String &wsUrl, bool tlsInsecure) {
         _client = &_plain;
     }
 
-    Serial.printf("[WS] Connecting to %s:%u%s (tls=%s)\n",
-                  host.c_str(), port, path.c_str(), _useTls ? "yes" : "no");
+    Serial.printf("[WS] Connecting to %s:%u%s (tls=%s heap=%lu max=%lu)\n",
+                  host.c_str(), port, path.c_str(), _useTls ? "yes" : "no",
+                  (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
 
     if (!_client->connect(host.c_str(), port)) {
-        Serial.println("[WS] TCP/TLS connect failed");
+        Serial.printf("[WS] TCP/TLS connect failed (heap=%lu max=%lu)\n",
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
         _client = nullptr;
         return false;
     }
