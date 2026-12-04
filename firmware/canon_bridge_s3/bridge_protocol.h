@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include "config.h"
 
 inline String buildHelloJson(const String &deviceId, const String &token, const String &fwVersion) {
     StaticJsonDocument<384> doc;
@@ -10,6 +11,7 @@ inline String buildHelloJson(const String &deviceId, const String &token, const 
     doc["token"] = token;
     doc["fw_version"] = fwVersion;
     doc["zlib"] = true;
+    doc["zlib_chunk"] = BRIDGE_ZLIB_INBUF_BYTES;
     String out;
     serializeJson(doc, out);
     return out;

@@ -287,9 +287,10 @@ bool ensureZlibContext() {
     }
     zlibCtx->outSlot = -1;
     zlibCtx->lastUsbProgressMs = millis();
-    zlibCtx->state = static_cast<tinfl_decompressor *>(calloc(1, sizeof(tinfl_decompressor)));
+    // Allocate largest contiguous blocks first to minimize heap fragmentation.
     zlibCtx->dict = static_cast<uint8_t *>(malloc(TINFL_LZ_DICT_SIZE));
-    zlibCtx->inBuf = static_cast<uint8_t *>(malloc(BRIDGE_MAX_CHUNK_BYTES));
+    zlibCtx->state = static_cast<tinfl_decompressor *>(calloc(1, sizeof(tinfl_decompressor)));
+    zlibCtx->inBuf = static_cast<uint8_t *>(malloc(BRIDGE_ZLIB_INBUF_BYTES));
     if (!zlibCtx->state || !zlibCtx->dict || !zlibCtx->inBuf) {
         Serial.printf("[ZLIB] Out of heap for inflate buffers (free=%lu max=%lu)\n",
                       (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
@@ -696,11 +697,11 @@ void handleZeroCopyBinarySlot(int binSlot, size_t len) {
 
 uint8_t *allocZlibBinaryBuffer(size_t totalNeeded, int *slotOut, size_t *capOut, void *ctx) {
     (void)ctx;
-    if (!zlibCtx || !zlibCtx->inBuf || totalNeeded > BRIDGE_MAX_CHUNK_BYTES) {
+    if (!zlibCtx || !zlibCtx->inBuf || totalNeeded > BRIDGE_ZLIB_INBUF_BYTES) {
         return nullptr;
     }
     *slotOut = 0;
-    *capOut = BRIDGE_MAX_CHUNK_BYTES;
+    *capOut = BRIDGE_ZLIB_INBUF_BYTES;
     return zlibCtx->inBuf;
 }
 
@@ -1110,6 +1111,8 @@ void handleSerialCommand(const String &cmdLine) {
                       cfg.tlsInsecure ? "true" : "false",
                       wsClient.isConnected() ? "true" : "false");
         Serial.printf("Device ID: %s\n", cfg.deviceId.c_str());
+        Serial.printf("Heap: free=%lu max=%lu\n",
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
         Serial.printf("Printer: %s vid_pid=%s proto=%u\n",
                       printerHost.isConnected() ? "CONNECTED" : "DISCONNECTED",
                       printerHost.vidPid().c_str(),

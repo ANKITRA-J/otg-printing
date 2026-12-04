@@ -99,11 +99,19 @@ class ActiveStream:
 
 
 class DeviceSession:
-    def __init__(self, device_id: str, websocket: WebSocket, fw_version: str, supports_zlib: bool = False) -> None:
+    def __init__(
+        self,
+        device_id: str,
+        websocket: WebSocket,
+        fw_version: str,
+        supports_zlib: bool = False,
+        zlib_chunk: int = 16384,
+    ) -> None:
         self.device_id = device_id
         self.websocket = websocket
         self.fw_version = fw_version
         self.supports_zlib = supports_zlib
+        self.zlib_chunk = zlib_chunk
         self.connected_at = time.time()
         self.last_seen = time.time()
         self.printer_connected = False
@@ -245,6 +253,8 @@ class BridgeHub:
             token = str(hello.get("token", ""))
             fw_version = str(hello.get("fw_version", ""))
             supports_zlib = bool(hello.get("zlib", False))
+            raw_zchunk = int(hello.get("zlib_chunk", 0) or 0)
+            zlib_chunk = max(1024, min(self.chunk_size, raw_zchunk)) if raw_zchunk > 0 else self.chunk_size
             expected = self.device_tokens.get(device_id)
             if not expected or not hmac.compare_digest(token, expected):
                 logger.warning("Rejected device auth for device_id=%s", device_id)
@@ -269,6 +279,7 @@ class BridgeHub:
                 websocket=websocket,
                 fw_version=fw_version,
                 supports_zlib=supports_zlib,
+                zlib_chunk=zlib_chunk,
             )
             self.sessions[device_id] = session
             await session.send_json(msg_hello_ack(device_id))
@@ -501,6 +512,7 @@ class BridgeHub:
                     self.update_job(job_id, bytes_sent=stream.bytes_sent)
 
                 if use_zlib:
+                    z_chunk = min(self.chunk_size, getattr(sess, "zlib_chunk", self.chunk_size) or self.chunk_size)
                     comp = zlib.compressobj(level=3)
                     pending = bytearray()
                     async for raw_block in chunk_iter:
@@ -510,17 +522,17 @@ class BridgeHub:
                         compressed = comp.compress(raw_block)
                         if compressed:
                             pending.extend(compressed)
-                        while len(pending) >= self.chunk_size:
-                            piece = bytes(pending[: self.chunk_size])
-                            del pending[: self.chunk_size]
+                        while len(pending) >= z_chunk:
+                            piece = bytes(pending[:z_chunk])
+                            del pending[:z_chunk]
                             await _send_flow_piece(piece)
                     tail = comp.flush(zlib.Z_FINISH)
                     if tail:
                         pending.extend(tail)
                     pos = 0
                     while pos < len(pending):
-                        await _send_flow_piece(bytes(pending[pos : pos + self.chunk_size]))
-                        pos += self.chunk_size
+                        await _send_flow_piece(bytes(pending[pos : pos + z_chunk]))
+                        pos += z_chunk
                     if raw_bytes_total > 0 and stream.bytes_sent > 0:
                         logger.info(
                             "Job %s zlib stream: %d raw -> %d wire bytes (%.2fx)",
